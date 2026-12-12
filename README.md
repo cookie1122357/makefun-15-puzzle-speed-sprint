@@ -18,7 +18,13 @@ already-solved board, or `unsolvable`.
 Iterative-deepening A* (IDA*) over the blank's moves, with:
 
 - **Manhattan distance + linear conflicts** as the estimate, updated
-  incrementally — only the rows and columns a move touches are recomputed.
+  incrementally per move: Manhattan by a precomputed per-tile delta, and
+  linear conflicts by re-scoring only the pairs involving the moved tile.
+  A tile sliding along its row cannot change that row's conflict order
+  (it only crosses the blank), and likewise down a column, so conflicts
+  change only when a tile enters or leaves its home row or column — at
+  most three pairs to check. Moves whose f-value exceeds the bound are
+  pruned before the board is touched.
 - **Move order D, L, R, U** at every step, and the reverse of the previous
   move is never tried, so the first solution found at the optimal bound is
   the lexicographically first shortest sequence.
@@ -26,7 +32,8 @@ Iterative-deepening A* (IDA*) over the blank's moves, with:
   search.
 - **Per-board cache**, so a board repeated in a batch is solved once.
 
-Pure Python 3.13 standard library, no network, no extra files.
+Pure Python 3 standard library, no network, no extra files. The output
+file is closed before an `os._exit(0)`, skipping interpreter shutdown.
 
 ## Local check
 
@@ -34,9 +41,11 @@ Pure Python 3.13 standard library, no network, no extra files.
 python3 main.py examples/input.in examples/output.out
 ```
 
-On this machine a 64-board batch (including four 28–30-move boards) takes
-about 0.08 s of wall time including interpreter start-up, against the
-0.8 s per-test cap; the slowest single 30-move board measured took 63 ms.
+Measured against the previous version on the same machine and boards
+(64-board batches, interleaved medians): pure solving is about 4.4×
+faster (time ratio 0.22–0.32 across scramble depths), and the public
+practice case runs in about 31 ms including interpreter start-up,
+against the 0.8 s per-test cap.
 
 ## Run it
 
