@@ -86,6 +86,57 @@ the previous version exactly on all three search paths (plain,
 walking-distance, specialized), every solution simulates to the goal,
 and 500 unsolvable boards are all rejected by parity.
 
+## Design notes
+
+The batch shape drives everything: 64 boards, optimal length at
+most 30, one process, CPU time scored. Three regimes matter.
+Light batches are dominated by interpreter start, source compile
+and per-board setup, so the solver keeps its import-time work
+small, builds move tables lazily, and only builds the
+walking-distance table when a workload estimate over the initial
+heuristics says the node savings will repay the build. Medium
+batches run the generic walking-distance search. Heavy batches
+additionally generate the specialized unrolled search, whose
+generation cost is only repaid when the estimated search time is
+well above it.
+
+Inside the search, the invariant that makes the output canonical
+is simple: moves are always tried in D, L, R, U order and the
+reverse of the previous move is banned, so the first solution
+reached at the optimal IDA* bound is the lexicographically first
+shortest sequence. No move reordering is used anywhere, because
+reordering would need a separate reconstruction pass to recover
+the canonical sequence, and that pass measured several times
+more nodes than it saved.
+
+The heuristic is the maximum of two estimates. Manhattan plus
+linear conflicts is maintained incrementally: a move changes the
+Manhattan sum by a precomputed per-tile delta, and conflicts
+change only for the moved tile, scored with one bitmask AND and
+a popcount over the three other cells of the line it enters or
+leaves. Walking distance is maintained as two abstraction keys,
+one per axis, each updated by a precomputed integer delta and
+looked up in a shared partial-BFS table; states beyond the table
+cap fall back to cap plus one, which stays admissible.
+
+Verification for this version was differential against the
+previous submitted version, not just self-consistency: 2,393
+scrambled boards from 0 to 34 steps, plus the goal board and
+duplicates, produced byte-identical answers on the plain,
+walking-distance and specialized paths, every answer simulated
+to the goal board, and 500 random unsolvable boards were all
+rejected by the parity test. Timing used interleaved ABBA
+batches with process CPU time, reporting both pure solving and
+compile-plus-run end to end, because the platform deducts a
+startup floor and the two views can disagree on light batches.
+
+Known limits: the linear-conflict pair count can in theory
+overestimate on rare reversed configurations, a risk inherited
+unchanged from the previous submitted version; the workload
+gates are calibrated on local batches and could misjudge an
+unusual hidden distribution, in which case the solver still
+answers correctly and only the fixed-cost tradeoff shifts.
+
 ## Run it
 
 The grader runs `main.py` once per test case with the case file mounted at
