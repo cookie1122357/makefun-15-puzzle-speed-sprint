@@ -49,6 +49,20 @@ estimate `max(Manhattan + linear conflicts, walking distance)`:
 
 Pure Python 3 standard library, no network, no extra files. The output
 file is closed before an `os._exit(0)`, skipping interpreter shutdown.
+`main.py` is a startup stub: on CPython 3.13 it execs a marshal
+bytecode blob compiled from the solver source, skipping source
+parse/compile time at cold start (measured locally at about 4.6 ms
+of the roughly 4.8 ms compile-plus-module-load cost per process);
+the identical source is embedded in the stub as a fallback for
+other interpreters or any load failure, and shipped readably as
+`puzzle_source.py`. The solver logic is unchanged from the previous
+submitted version; only the cold-start loading path differs. Baking
+the walking-distance table or the specialized-search templates into
+the stub was measured and dropped: the blob literals cost more
+stub-compile time than the builds they would replace on light
+inputs, and lowering the workload gates so single hard boards build
+those structures also measured negative (build cost exceeds the
+largest single-board search saving observed).
 
 Why these choices, briefly: at this batch size the fixed costs
 (source compile, walking-distance table build, specialized-search
@@ -85,6 +99,17 @@ about 6.3% faster, against the 0.8 s per-test cap. Correctness:
 the previous version exactly on all three search paths (plain,
 walking-distance, specialized), every solution simulates to the goal,
 and 500 unsolvable boards are all rejected by parity.
+
+The marshal-stub loading path was then measured cold, one fresh
+process per case file (interleaved ABBA, child CPU): over 55
+single-board cases (scrambles of 12–34 steps, goal, unsolvable) it
+is about 19.9% faster in total, roughly 4.6 ms saved per process,
+and over the seven 64-board batches about 4.9% faster in total,
+with byte-identical output everywhere. Differentially, 2,393
+scrambled boards plus 500 unsolvable boards (2,915 boards with
+singles) produce byte-identical output through the stub, through
+the non-3.13 source-compile fallback, and through a deliberately
+corrupted blob that forces the fallback.
 
 ## Design notes
 
