@@ -306,6 +306,16 @@ _PRE = {}  # board -> _setup tuple, filled by main()
 # 24964-state table's node counts locally at a fifth of the build cost.
 # Cap 16 measured best: cap 14/15 build cheaper but expand more
 # nodes on deep boards, cap 18 builds slower for no node gain.
+# The table holds about five thousand states at this cap; a
+# lookup miss means the true walking distance exceeds the cap,
+# and cap plus one is still an admissible estimate there. The
+# search treats that fallback uniformly, so no special case is
+# needed when a move re-enters the table from beyond the cap:
+# the key is recomputed from the integer delta every move and
+# the dictionary simply answers again. Building the table is a
+# partial breadth-first search from the goal abstraction, with
+# neighbour checks done by mask instead of shift, and it is
+# only built when the batch workload estimate repays it.
 _WD_CAP = 16
 _WD = None
 
