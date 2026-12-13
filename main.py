@@ -15,7 +15,8 @@ precomputed integer delta. Move tables are pre-filtered by the banned
 reverse move and pack per-tile deltas into one tuple. Per-board setup
 (parity, initial heuristic, both walking-distance keys) is one table
 lookup pass. Heavy inputs additionally get a specialized unrolled
-search generated per move pattern (see _SPEC_CODE below). Moves run
+search generated per move pattern (see _SPEC_CODE below; gated on
+the workload estimate in main, generic search otherwise). Moves run
 in D, L, R, U order with the reverse move banned, so the first
 solution at the optimal bound is the canonical lexicographically
 first shortest sequence. Unsolvable boards are rejected by parity
@@ -55,7 +56,8 @@ for _pos in range(16):
                                          + (HOME_COL[_t] if _t else 3)) + 2)
 _PT = tuple(16 if t == 0 else t for t in range(16))
 _BIT3 = tuple(1 << (3 * i) for i in range(16))
-# _LC as digit string: entry = 2 * digit, decoded by translate.
+# _LC as digit string: entry = 2 * digit (0..12), decoded by
+# translate at import; index is the line's four codes in base 5.
 _LC = ('0000000111000110000100000001110022211233112231122200011001220002211123111220000100112000120000211112'
     '0000000111000110000100000001110022211233112231122200222003332245522445224441123311344223553345633455'
     '1122311334223452233533445112221133322344223342233300011001220002211123111220012200233112442234522344'
