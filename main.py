@@ -90,6 +90,25 @@ _LC = ('000000011100011000010000000111002221123311223112220001100122000221112311
           for i in range(256)))
 
 
+# Setup cost matters most on light batches, where it can be a
+# third of pure solving time, so the per-board pass is kept to a
+# single loop over the sixteen cells. Each cell contributes one
+# packed integer: the tile's Manhattan distance in the low byte,
+# its row walking-distance key bit above that, and its column
+# key bit higher still, with field widths chosen so the three
+# sums never carry into each other. The same loop maintains the
+# inversion parity with a seen-tile bitmask, counting the blank
+# as tile sixteen and correcting for its position afterwards;
+# boards that fail parity return early and never reach search.
+# Linear conflicts are added afterwards from the line table,
+# eight lookups of four base-five codes each, only for solvable
+# boards. The result is everything the search needs: the blank
+# position, the initial Manhattan-plus-conflicts estimate, and
+# both walking-distance keys with the blank line folded in.
+# Results are cached by board in main, so a repeated board in a
+# batch pays this pass once, and the workload estimate that
+# gates the walking-distance table and the specialized search
+# reuses the same initial heuristics instead of recomputing.
 def _setup(board):
     """(blank, initial heuristic, row WD key, column WD key), with
     blank -1 for unsolvable boards. One pass computes inversion
