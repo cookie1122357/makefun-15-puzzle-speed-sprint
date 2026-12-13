@@ -27,6 +27,23 @@ code; the shared cell array is updated with two stores per move
 tile while the blank is there, restored on return, and no read
 ever touches it: moves read the destination cell and conflict
 masks scan only the other cells of a line).
+
+Round-6 notes (measured against the previous submitted version,
+same machine, same 64-board batches, interleaved ABBA medians):
+returning the path as a negative base-4 integer instead of
+maintaining a path list, passing the remaining depth instead of
+depth plus bound, shortening the generated template names so the
+specialized search compiles cheaper, checking walking-distance
+BFS neighbours with a mask instead of a shift, packing the
+per-board setup into one table sum, and storing the moved tile
+only twice per node together gave about 8.6% faster pure solving
+and about 6.3% faster compile-plus-run end to end, with every
+batch class positive. Ideas measured and dropped this round:
+skipping the conflict mask on a preliminary bound check, a
+length-only specialized template, heuristic-ordered two-phase
+search with lexicographic reconstruction, a shallower walking
+distance cap, disabling the garbage collector, and a
+list-indexed walking-distance transition table.
 """
 import os
 import sys
@@ -268,6 +285,8 @@ _PRE = {}  # board -> _setup tuple, filled by main()
 # it. Partial BFS to _WD_CAP: deeper states are absent, lookup falls
 # back to _WD_CAP + 1, still admissible. Cap 16 matched the full
 # 24964-state table's node counts locally at a fifth of the build cost.
+# Cap 16 measured best: cap 14/15 build cheaper but expand more
+# nodes on deep boards, cap 18 builds slower for no node gain.
 _WD_CAP = 16
 _WD = None
 

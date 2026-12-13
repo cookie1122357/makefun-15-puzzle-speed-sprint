@@ -50,6 +50,26 @@ estimate `max(Manhattan + linear conflicts, walking distance)`:
 Pure Python 3 standard library, no network, no extra files. The output
 file is closed before an `os._exit(0)`, skipping interpreter shutdown.
 
+Why these choices, briefly: at this batch size the fixed costs
+(source compile, walking-distance table build, specialized-search
+generation) are the same order as the search itself on medium
+batches, so every expensive structure is gated on a workload
+estimate and light inputs take the plain path. Inside the search,
+the per-node budget is dominated by the recursive call, the
+per-tile entry unpack, the walking-distance dictionary lookup and
+the board update, so the round-6 work targeted exactly those:
+the path comes back as a negative base-4 integer (no path list
+append/pop, no type check), the recursion carries the remaining
+depth only, the generated templates use short names so they
+compile cheaper, the board array is written twice per move
+instead of four times, and per-board setup is a single packed
+table sum. Each change was kept only after an interleaved ABBA
+measurement on the same boards showed a positive median and a
+positive minimum; several plausible ideas (mask skipping,
+length-only templates, two-phase ordering, a shallower walking
+distance cap, list-indexed transitions) measured negative and
+were dropped.
+
 ## Local check
 
 ```sh
