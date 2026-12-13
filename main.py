@@ -12,10 +12,14 @@ bring every tile to its home line, ignoring the other axis; both axes
 share one table, built lazily by partial BFS only when the input looks
 heavy enough, and each move updates one abstraction key by a
 precomputed integer delta. Move tables are pre-filtered by the banned
-reverse move and pack per-tile deltas into one tuple. Moves run in
-D, L, R, U order with the reverse move banned, so the first solution
-at the optimal bound is the canonical lexicographically first shortest
-sequence. Unsolvable boards are rejected by parity before any search.
+reverse move and pack per-tile deltas into one tuple. Per-board setup
+(parity, initial heuristic, both walking-distance keys) is one table
+lookup pass. Heavy inputs additionally get a specialized unrolled
+search generated per move pattern (see _SPEC_CODE below). Moves run
+in D, L, R, U order with the reverse move banned, so the first
+solution at the optimal bound is the canonical lexicographically
+first shortest sequence. Unsolvable boards are rejected by parity
+before any search.
 """
 import os
 import sys
@@ -24,41 +28,103 @@ GOAL = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0)
 HOME_ROW = [0] + [(t - 1) // 4 for t in range(1, 16)]
 HOME_COL = [0] + [(t - 1) % 4 for t in range(1, 16)]
 
+# Per-board setup tables. _MD[tile][pos]: Manhattan distance.
+# _ROW_CODE[line][tile]: home column + 1 if the tile belongs to that
+# row, else 0 (likewise _COL_CODE); a line's four codes in base 5
+# index _LC, the line's linear-conflict contribution 2 * (conflict
+# pairs among its home-line tiles in line order). _RS/_CS[pos * 16 +
+# tile]: the walking-distance key bit for that tile at that cell
+# (row / column abstraction; blank counts as goal line 3). _PT maps
+# the blank to 16 for the inversion-parity loop.
+_MD = [[0] * 16 for _ in range(16)]
+_ROW_CODE = [[0] * 16 for _ in range(4)]
+_COL_CODE = [[0] * 16 for _ in range(4)]
+_RS = [0] * 256
+_CS = [0] * 256
+for _t in range(1, 16):
+    _hr, _hc = HOME_ROW[_t], HOME_COL[_t]
+    _ROW_CODE[_hr][_t] = _hc + 1
+    _COL_CODE[_hc][_t] = _hr + 1
+    for _p in range(16):
+        _MD[_t][_p] = abs(_p // 4 - _hr) + abs(_p % 4 - _hc)
+for _pos in range(16):
+    for _t in range(16):
+        _RS[_pos * 16 + _t] = 1 << (3 * ((_pos // 4) * 4
+                                         + (HOME_ROW[_t] if _t else 3)) + 2)
+        _CS[_pos * 16 + _t] = 1 << (3 * ((_pos % 4) * 4
+                                         + (HOME_COL[_t] if _t else 3)) + 2)
+_PT = tuple(16 if t == 0 else t for t in range(16))
+_BIT3 = tuple(1 << (3 * i) for i in range(16))
+# _LC as digit string: entry = 2 * digit, decoded by translate.
+_LC = ('0000000111000110000100000001110022211233112231122200011001220002211123111220000100112000120000211112'
+    '0000000111000110000100000001110022211233112231122200222003332245522445224441123311344223553345633455'
+    '1122311334223452233533445112221133322344223342233300011001220002211123111220012200233112442234522344'
+    '0002200133000332224522244111231123411134222353334511122112331113322234222330000100112000120000211112'
+    '0011200223112341122422334000120012300023111242223400002001130001300003222241111211223111231111322223'
+    '0000000111000110000100000001110022211233112231122200011001220002211123111220000100112000120000211112'
+    '0000000111000110000100000').encode().translate(
+    bytes(2 * (i - 48) if 48 <= i <= 54 else 0
+          for i in range(256)))
 
-def _md(tile, pos):
-    return abs(pos // 4 - HOME_ROW[tile]) + abs(pos % 4 - HOME_COL[tile])
+
+def _setup(board):
+    """(blank, initial heuristic, row WD key, column WD key), with
+    blank -1 for unsolvable boards. One pass computes inversion
+    parity (seen-bitmask popcount, blank counted as tile 16 and
+    corrected for; parity plus blank row from the bottom must be
+    odd), Manhattan distance, and both walking-distance keys;
+    linear conflicts come from the _LC line table. Unsolvable
+    boards still pay the pass, but skip the conflict lookups."""
+    seen = parity = heur = rk = ck = pos = 0
+    for t in board:
+        tt = _PT[t]
+        parity ^= ((seen >> (tt + 1)).bit_count() & 1)
+        seen |= 1 << tt
+        heur += _MD[t][pos]
+        rk += _RS[pos * 16 + t]
+        ck += _CS[pos * 16 + t]
+        pos += 1
+    blank = board.index(0)
+    if not (parity ^ ((15 - blank) & 1) ^ ((4 - blank // 4) & 1)):
+        return (-1, 0, 0, 0)
+    b = board
+    for line in range(4):
+        rc = _ROW_CODE[line]
+        cc = _COL_CODE[line]
+        q = line * 4
+        heur += (_LC[rc[b[q]] + 5 * rc[b[q + 1]] + 25 * rc[b[q + 2]]
+                     + 125 * rc[b[q + 3]]]
+                 + _LC[cc[b[line]] + 5 * cc[b[line + 4]]
+                       + 25 * cc[b[line + 8]]
+                       + 125 * cc[b[line + 12]]])
+    return (blank, heur, rk + blank // 4, ck + blank % 4)
 
 
-def _make_scan(add_cells, rem_cells, positions, tile_pos,
-               add_qualifying, rem_qualifying, home_pos):
-    # Conflict masks: masks(qualifying)[tile] is a 48-bit int whose bit
-    # 16*i + t is set when tile t in the i-th scanned cell would form a
-    # linear-conflict pair with the moved tile. Scanned cells are the
-    # three other cells of the line the tile enters (add) or leaves
-    # (rem); qualifying lists that line's tiles by home position.
-    def masks(qualifying):
-        # Depends on the moved tile only through th, its home position
-        # along the line; only qualifying tiles can conflict.
-        by_th = []
-        for th in range(4):
-            m = 0
-            for i, pos in enumerate(positions):
-                before = pos < tile_pos
-                for hp, other in enumerate(qualifying):
-                    if before != (hp < th):
-                        m |= 1 << (16 * i + other)
-            by_th.append(m)
-        return tuple(by_th[home_pos[t]] for t in range(16))
-    return (add_cells, rem_cells, masks(add_qualifying),
-            masks(rem_qualifying))
-
-
-# Tiles belonging to each row / column, by home position along the line.
-ROW_TILES = [tuple(range(4 * line + 1, 4 * line + 5)) for line in range(4)]
-COL_TILES = [tuple(line + 1 + 4 * k for k in range(4)) for line in range(4)]
+# Conflict masks by ((vert * 4 + line) * 4 + tile_pos) * 4 + th,
+# where th is the moved tile's home position along the line: bit
+# 16*i + t set when tile t in the i-th scanned cell of that line
+# would form a linear-conflict pair with the moved tile.
+_CM = (
+    0,8590065666,146031116322,2345087926818,8738,8590074400,146031124992,2345087934464,
+    572662306,9162465824,146599322112,2345589022720,37529996894754,37521406829088,37383965778432,35184908967936,
+    0,17180131332,292062232644,4690175853636,17476,17180148800,292062249984,4690175868928,
+    1145324612,18324931648,293198644224,4691178045440,75059993789508,75042813658176,74767931556864,70369817935872,
+    0,34360262664,584124465288,9380351707272,34952,34360297600,584124499968,9380351737856,
+    2290649224,36649863296,586397288448,9382356090880,150119987579016,150085627316352,149535863113728,140739635871744,
+    0,68720525328,1168248930576,18760703414544,69904,68720595200,1168248999936,18760703475712,
+    4581298448,73299726592,1172794576896,18764712181760,300239975158032,300171254632704,299071726227456,281479271743488,
+    0,8590065666,25770196998,60130459662,30,8590065692,25770197016,60130459664,
+    1966110,8591769628,25771376664,60130590736,128850984990,120260919324,103080787992,68720525328,
+    0,137441050656,412323151968,962087354592,480,137441051072,412323152256,962087354624,
+    31457760,137468314048,412342026624,962089451776,2061615759840,1924174709184,1649292607872,1099528405248,
+    0,2199056810496,6597170431488,15393397673472,7680,2199056817152,6597170436096,15393397673984,
+    503324160,2199493024768,6597472425984,15393431228416,32985852157440,30786795346944,26388681725952,17592454483968,
+    0,35184908967936,105554726903808,246294362775552,122880,35184909074432,105554726977536,246294362783744,
+    8053186560,35191888396288,105559558815744,246294899654656,527773634519040,492588725551104,422218907615232,281479271743488,
+)
 
 # Raw moves per blank cell, D, L, R, U order: (dest, letter, index,
-# undo_index, scan, is_vertical, blank_line, dest_line). blank_line /
+# undo_index, is_vertical, blank_line, dest_line, blank). blank_line /
 # dest_line are the row (vertical) or column (horizontal) the blank
 # leaves/enters; per-tile deltas are derived from them below.
 MOVES = []
@@ -68,36 +134,42 @@ for _blank in range(16):
     for _idx, (_dr, _dc, _letter) in enumerate(
             ((1, 0, 68), (0, -1, 76), (0, 1, 82), (-1, 0, 85))):
         _r, _c = _br + _dr, _bc + _dc
-        if not (0 <= _r < 4 and 0 <= _c < 4):
-            continue
-        _dest = _r * 4 + _c
-        if _dr:  # vertical: tile changes row, column conflicts unchanged
-            _scan = _make_scan(
-                tuple(_br * 4 + k for k in range(4) if k != _bc),
-                tuple(_r * 4 + k for k in range(4) if k != _bc),
-                tuple(k for k in range(4) if k != _bc),
-                _bc, ROW_TILES[_br], ROW_TILES[_r], HOME_COL)
-        else:  # horizontal: tile changes column, row conflicts unchanged
-            _scan = _make_scan(
-                tuple(_bc + 4 * k for k in range(4) if k != _br),
-                tuple(_c + 4 * k for k in range(4) if k != _br),
-                tuple(k for k in range(4) if k != _br),
-                _br, COL_TILES[_bc], COL_TILES[_c], HOME_ROW)
-        _opts.append((_dest, _letter, _idx, (3, 2, 1, 0)[_idx], _scan,
-                      bool(_dr), _br if _dr else _bc,
-                      _r if _dr else _c))
+        if 0 <= _r < 4 and 0 <= _c < 4:
+            _opts.append((_r * 4 + _c, _letter, _idx, (3, 2, 1, 0)[_idx],
+                          bool(_dr), _br if _dr else _bc,
+                          _r if _dr else _c, _blank))
     MOVES.append(tuple(_opts))
 
 
-def _entries(scan, vert, blank_line, dest_line, wd_deltas=None):
+def _entries(vert, blank_line, dest_line, blank, wd_deltas=None):
     # Per-tile packed entry, one unpack in the search loop:
     # (md_delta, lc_code * 2, conflict_mask, cell0, cell1, cell2
     # [, wd_delta]). md_delta: Manhattan change as the tile slides into
     # the blank (only the line coordinate changes). lc_code: +1 tile
     # enters its home line, -1 leaves it, 0 conflicts cannot change
-    # (mask 0, cells unused).
-    add_cells, rem_cells, add_masks, rem_masks = scan
-    home = HOME_ROW if vert else HOME_COL
+    # (mask 0, cells unused). Conflict masks: bit 16*i + t is set when
+    # tile t in the i-th scanned cell (the three other cells of the
+    # line the tile enters/leaves) would form a linear-conflict pair
+    # with the moved tile; only tiles belonging to that line qualify,
+    # and the mask depends on the moved tile only through its home
+    # position along the line, so four masks cover all tiles.
+    if vert:
+        bc = blank % 4
+        add_cells = tuple(blank_line * 4 + k for k in range(4) if k != bc)
+        rem_cells = tuple(dest_line * 4 + k for k in range(4) if k != bc)
+        tile_pos = bc
+        home, home_pos = HOME_ROW, HOME_COL
+    else:
+        br = blank // 4
+        add_cells = tuple(blank_line + 4 * k for k in range(4) if k != br)
+        rem_cells = tuple(dest_line + 4 * k for k in range(4) if k != br)
+        tile_pos = br
+        home, home_pos = HOME_COL, HOME_ROW
+
+    add_base = ((vert * 4 + blank_line) * 4 + tile_pos) * 4
+    rem_base = ((vert * 4 + dest_line) * 4 + tile_pos) * 4
+    add_masks = tuple(_CM[add_base + home_pos[t]] for t in range(16))
+    rem_masks = tuple(_CM[rem_base + home_pos[t]] for t in range(16))
     out = []
     for tile in range(16):
         if tile:
@@ -119,17 +191,26 @@ def _entries(scan, vert, blank_line, dest_line, wd_deltas=None):
     return tuple(out)
 
 
-# Plain move table pre-filtered by banned reverse move:
-# MOVES2P[blank][banned + 1], D, L, R, U order, banned move removed.
-# Entries built once per move, shared across the lists.
-_PLAIN = [[(dest, letter, undo,
-            _entries(scan, vert, blank_line, dest_line), idx)
-           for dest, letter, idx, undo, scan, vert,
-           blank_line, dest_line in opts] for opts in MOVES]
-MOVES2P = [tuple(
-    tuple((dest, letter, undo, entries)
-          for dest, letter, undo, entries, idx in opts if idx != banned)
-    for banned in (-1, 0, 1, 2, 3)) for opts in _PLAIN]
+# Plain move table, built lazily on the first plain board so heavy
+# WD-only inputs never pay for it: MOVES2P[blank][banned + 1],
+# D, L, R, U order, banned move removed. Entries built once per
+# move, shared across the lists.
+MOVES2P = None
+
+
+def _build_moves_plain():
+    global MOVES2P
+    if MOVES2P is not None:
+        return
+    plain = [[(dest, letter, undo,
+               _entries(vert, blank_line, dest_line, blank), idx)
+              for dest, letter, idx, undo, vert,
+              blank_line, dest_line, blank in opts] for opts in MOVES]
+    MOVES2P = [tuple(
+        tuple((dest, letter, undo + 1, entries)
+              for dest, letter, undo, entries, idx in opts
+              if idx != banned)
+        for banned in (-1, 0, 1, 2, 3)) for opts in plain]
 
 # Walking-distance move table, built lazily with the distance table.
 MOVES2 = None
@@ -142,8 +223,8 @@ def _build_moves_wd():
     table = []
     for opts in MOVES:
         built = []
-        for (dest, letter, idx, undo, scan, vert,
-             blank_line, dest_line) in opts:
+        for (dest, letter, idx, undo, vert,
+             blank_line, dest_line, blank) in opts:
             # WD key delta per tile. Key = (counts_code << 2) |
             # blank_line; counts_code packs the 4x4 count matrix
             # (tiles per line by goal line, blank as goal line 3) at
@@ -155,18 +236,18 @@ def _build_moves_wd():
             # column key on horizontal moves.
             home = HOME_ROW if vert else HOME_COL
             wd_deltas = tuple(
-                (((1 << (3 * (blank_line * 4 + home[t])))
-                  - (1 << (3 * (dest_line * 4 + home[t])))
-                  - (1 << (3 * (blank_line * 4 + 3)))
-                  + (1 << (3 * (dest_line * 4 + 3)))) << 2)
+                ((_BIT3[blank_line * 4 + home[t]]
+                  - _BIT3[dest_line * 4 + home[t]]
+                  - _BIT3[blank_line * 4 + 3]
+                  + _BIT3[dest_line * 4 + 3]) << 2)
                 + (dest_line - blank_line)
                 for t in range(16))
             built.append((dest, letter, undo,
-                          _entries(scan, vert, blank_line, dest_line,
+                          _entries(vert, blank_line, dest_line, blank,
                                    wd_deltas),
                           vert, idx))
         table.append(tuple(
-            tuple((dest, letter, undo, entries, vert)
+            tuple((dest, letter, undo + 1, entries, vert)
                   for dest, letter, undo, entries, vert, idx in built
                   if idx != banned)
             for banned in (-1, 0, 1, 2, 3)))
@@ -178,7 +259,7 @@ _BIT16 = tuple(1 << (16 + t) for t in range(16))
 _BIT32 = tuple(1 << (32 + t) for t in range(16))
 
 _CACHE = {}
-_PRE = {}  # board -> (blank, initial heuristic), filled by main()
+_PRE = {}  # board -> _setup tuple, filled by main()
 
 # WD table, built lazily by main() when the workload estimate pays for
 # it. Partial BFS to _WD_CAP: deeper states are absent, lookup falls
@@ -196,10 +277,8 @@ def _build_wd():
             if not 0 <= nbr < 4:
                 continue
             for j in range(4):
-                dcode = (1 << (3 * (br * 4 + j))) \
-                    - (1 << (3 * (nbr * 4 + j))) \
-                    - (1 << (3 * (br * 4 + 3))) \
-                    + (1 << (3 * (nbr * 4 + 3)))
+                dcode = (_BIT3[br * 4 + j] - _BIT3[nbr * 4 + j]
+                         - _BIT3[br * 4 + 3] + _BIT3[nbr * 4 + 3])
                 opts.append(((dcode << 2) + (nbr - br),
                              3 * (nbr * 4 + j) + 2))
         trans.append(tuple(opts))
@@ -224,42 +303,162 @@ def _build_wd():
     return dist
 
 
-def _initial_heur(cells):
-    total = 0
-    for pos in range(16):
-        tile = cells[pos]
-        if tile:
-            total += _md(tile, pos)
-    for line in range(4):
-        seq = [HOME_COL[cells[line * 4 + k]] for k in range(4)
-               if cells[line * 4 + k] and HOME_ROW[cells[line * 4 + k]] == line]
-        for i in range(len(seq)):
-            for j in range(i + 1, len(seq)):
-                if seq[j] < seq[i]:
-                    total += 2
-        seq = [HOME_ROW[cells[line + 4 * k]] for k in range(4)
-               if cells[line + 4 * k] and HOME_COL[cells[line + 4 * k]] == line]
-        for i in range(len(seq)):
-            for j in range(i + 1, len(seq)):
-                if seq[j] < seq[i]:
-                    total += 2
-    return total
+# Specialized WD search, built only for heavy inputs (see main).
+# One template function per move pattern (the sequence of vertical /
+# horizontal moves for a blank cell with a banned reverse move, in
+# D, L, R, U order): moves unrolled, destination cell / letter /
+# blank cell as patched code constants (sentinels 10001+i, 20001+i,
+# 30001 in the generated source), per-tile entries and the callee
+# for each move as patched default arguments. This removes the
+# move-list loop, move tuple unpack, and vertical/horizontal branch
+# from the hot loop (~11% on heavy local batches); generating and
+# compiling the templates costs a few ms, so main gates it on the
+# workload estimate and any failure falls back to the generic
+# search in solve_one. The generator code below is kept in a
+# string and compiled only when the gate fires, so light inputs
+# do not pay its compile time at startup; it is plain readable
+# Python, exec'd into this module's globals. _CELLS/_PATH are
+# shared scratch, reused across boards (solving is sequential).
+_CELLS = [0] * 16
+_PATH = []
+_SPEC = None
+
+_SPEC_CODE = r'''
+import types
 
 
-def _blank_if_solvable(board):
-    # Blank position or -1. Parity: inversions (seen-bitmask popcount)
-    # + blank row from bottom must be odd.
-    seen = 0
-    parity = 0
-    blank = 15
-    for pos in range(16):
-        tile = board[pos]
-        if tile:
-            parity ^= ((seen >> (tile + 1)).bit_count() & 1)
-            seen |= 1 << tile
+_SPEC_BLOCK = {
+    "V": """
+    tile = _cells[10001]
+    delta, code2, mask, c0, c1, c2, wd_delta = _e0[tile]
+    new_heur = heur + delta
+    if mask:
+        new_heur += code2 * ((_B[_cells[c0]] | _B16[_cells[c1]]
+                              | _B32[_cells[c2]]) & mask).bit_count()
+    f = nd + new_heur
+    if f <= bound or f < nxt:
+        nrow_key = row_key + wd_delta
+        try:
+            nwd_r = _wd[nrow_key]
+        except KeyError:
+            nwd_r = CAP1
+        wsum = nwd_r + wd_c
+        if wsum > new_heur:
+            f = nd + wsum
+        if f > bound:
+            if f < nxt:
+                nxt = f
         else:
-            blank = pos
-    return blank if parity ^ ((4 - blank // 4) & 1) else -1
+            _append(20001)
+            if new_heur == 0:
+                return -1
+            _cells[30001] = tile
+            _cells[10001] = 0
+            got = _n0(nd, bound, new_heur, nrow_key, col_key,
+                      nwd_r, wd_c)
+            if got == -1:
+                return -1
+            if got < nxt:
+                nxt = got
+            _cells[10001] = tile
+            _cells[30001] = 0
+            _pop()
+""",
+    "H": """
+    tile = _cells[10001]
+    delta, code2, mask, c0, c1, c2, wd_delta = _e0[tile]
+    new_heur = heur + delta
+    if mask:
+        new_heur += code2 * ((_B[_cells[c0]] | _B16[_cells[c1]]
+                              | _B32[_cells[c2]]) & mask).bit_count()
+    f = nd + new_heur
+    if f <= bound or f < nxt:
+        ncol_key = col_key + wd_delta
+        try:
+            nwd_c = _wd[ncol_key]
+        except KeyError:
+            nwd_c = CAP1
+        wsum = wd_r + nwd_c
+        if wsum > new_heur:
+            f = nd + wsum
+        if f > bound:
+            if f < nxt:
+                nxt = f
+        else:
+            _append(20001)
+            if new_heur == 0:
+                return -1
+            _cells[30001] = tile
+            _cells[10001] = 0
+            got = _n0(nd, bound, new_heur, row_key, ncol_key,
+                      wd_r, nwd_c)
+            if got == -1:
+                return -1
+            if got < nxt:
+                nxt = got
+            _cells[10001] = tile
+            _cells[30001] = 0
+            _pop()
+""",
+}
+
+
+def _build_spec():
+    global _SPEC
+    if _SPEC is not None:
+        return
+    _build_moves_wd()
+    templates = {}
+    funcs = [None] * 80
+    for blank in range(16):
+        for banned in range(5):
+            moves = MOVES2[blank][banned]
+            pattern = tuple("V" if mv[4] else "H" for mv in moves)
+            tmpl = templates.get(pattern)
+            if tmpl is None:
+                defaults = ",".join(
+                    [f"_e{i}=None" for i in range(len(pattern))]
+                    + [f"_n{i}=None" for i in range(len(pattern))]
+                    + ["_cells=None", "_append=None", "_pop=None",
+                       "_wd=None", "_B=None", "_B16=None",
+                       "_B32=None"])
+                body = "".join(
+                    _SPEC_BLOCK[v].replace("10001", str(10001 + i))
+                    .replace("20001", str(20001 + i))
+                    .replace("_e0", f"_e{i}").replace("_n0", f"_n{i}")
+                    for i, v in enumerate(pattern))
+                source = (f"def tmpl(g, bound, heur, row_key, col_key,"
+                          f" wd_r, wd_c, {defaults}):\n"
+                          f"    nxt = 1073741824\n    nd = g + 1"
+                          + body.replace("CAP1", str(_WD_CAP + 1))
+                          + "    return nxt\n")
+                namespace = {}
+                exec(compile(source, "spec", "exec"), namespace)
+                tmpl = namespace["tmpl"]
+                templates[pattern] = tmpl
+            mapping = {30001: blank}
+            for i, mv in enumerate(moves):
+                mapping[10001 + i] = mv[0]
+                mapping[20001 + i] = mv[1]
+            consts = tuple(mapping.get(c, c) if type(c) is int else c
+                           for c in tmpl.__code__.co_consts)
+            code = tmpl.__code__.replace(co_consts=consts)
+            defaults = tuple(
+                [mv[3] for mv in moves] + [None] * len(moves)
+                + [_CELLS, _PATH.append, _PATH.pop, _WD,
+                   _BIT, _BIT16, _BIT32])
+            funcs[blank * 5 + banned] = types.FunctionType(
+                code, {}, f"spec{blank}_{banned}", defaults)
+    for blank in range(16):
+        for banned in range(5):
+            moves = MOVES2[blank][banned]
+            fn = funcs[blank * 5 + banned]
+            defaults = list(fn.__defaults__)
+            for i, mv in enumerate(moves):
+                defaults[len(moves) + i] = funcs[mv[0] * 5 + mv[2]]
+            fn.__defaults__ = tuple(defaults)
+    _SPEC = funcs
+'''
 
 
 def solve_one(board):
@@ -271,56 +470,52 @@ def solve_one(board):
         return ""
     pre = _PRE.get(board)
     if pre is None:
-        blank = _blank_if_solvable(board)
-        if blank < 0:
-            _CACHE[board] = None
-            return None
-        heur = _initial_heur(list(board))
-    else:
-        blank, heur = pre
+        pre = _setup(board)
+    blank, heur, row_key, col_key = pre
+    if blank < 0:
+        _CACHE[board] = None
+        return None
 
-    cells = list(board)
-    path = []
+    cells = _CELLS
+    cells[:] = board
+    path = _PATH
+    path.clear()
     wd = _WD if heur >= 14 else None
     if wd is not None:
         _build_moves_wd()
-        row_counts = [0] * 16
-        col_counts = [0] * 16
-        brow = bcol = 0
-        for pos in range(16):
-            tile = cells[pos]
-            r, c = divmod(pos, 4)
-            if tile:
-                gr, gc = HOME_ROW[tile], HOME_COL[tile]
-            else:
-                gr = gc = 3
-                brow, bcol = r, c
-            row_counts[r * 4 + gr] += 1
-            col_counts[c * 4 + gc] += 1
-        row_key = brow
-        col_key = bcol
-        for i in range(16):
-            row_key |= row_counts[i] << (3 * i + 2)
-            col_key |= col_counts[i] << (3 * i + 2)
         wd_r = wd.get(row_key, _WD_CAP + 1)
         wd_c = wd.get(col_key, _WD_CAP + 1)
         eff0 = heur if heur >= wd_r + wd_c else wd_r + wd_c
     else:
-        row_key = col_key = wd_r = wd_c = 0
+        _build_moves_plain()
+        wd_r = wd_c = 0
         eff0 = heur
+
+    if wd is not None and _SPEC is not None:
+        root = _SPEC[blank * 5]
+        bound = eff0
+        while True:
+            got = root(0, bound, heur, row_key, col_key, wd_r, wd_c)
+            if got == -1:
+                answer = bytes(path).decode()
+                _CACHE[board] = answer
+                return answer
+            if got >= 1 << 30:
+                _CACHE[board] = None
+                return None
+            bound = got
 
     if wd is None:
         def search(depth, bound, blank, heur, banned,
                    cells=cells, path=path, moves=MOVES2P):
             nxt = 1 << 30
             nd = depth + 1
-            for dest, letter, undo, entries in moves[blank][banned + 1]:
+            for dest, letter, undo, entries in moves[blank][banned]:
                 tile = cells[dest]
                 delta, code2, mask, c0, c1, c2 = entries[tile]
                 new_heur = heur + delta
                 if mask:
-                    present = _BIT[cells[c0]] | _BIT16[cells[c1]] \
-                        | _BIT32[cells[c2]]
+                    present = _BIT[cells[c0]] | _BIT16[cells[c1]] | _BIT32[cells[c2]]
                     new_heur += code2 * (present & mask).bit_count()
                 f = nd + new_heur
                 if f > bound:
@@ -344,30 +539,39 @@ def solve_one(board):
     else:
         def search(depth, bound, blank, heur, banned, row_key, col_key,
                    wd_r, wd_c, cells=cells, path=path, moves=MOVES2,
-                   wd_get=wd.get, cap1=_WD_CAP + 1):
+                   wd_get=wd, cap1=_WD_CAP + 1):
             nxt = 1 << 30
             nd = depth + 1
-            for dest, letter, undo, entries, vert in moves[blank][banned + 1]:
+            for dest, letter, undo, entries, vert in moves[blank][banned]:
                 tile = cells[dest]
                 delta, code2, mask, c0, c1, c2, wd_delta = entries[tile]
                 new_heur = heur + delta
                 if mask:
-                    present = _BIT[cells[c0]] | _BIT16[cells[c1]] \
-                        | _BIT32[cells[c2]]
+                    present = _BIT[cells[c0]] | _BIT16[cells[c1]] | _BIT32[cells[c2]]
                     new_heur += code2 * (present & mask).bit_count()
+                f = nd + new_heur
+                if f > bound and f >= nxt:
+                    continue
                 if vert:
                     nrow_key = row_key + wd_delta
-                    nwd_r = wd_get(nrow_key, cap1)
+                    try:
+                        nwd_r = wd_get[nrow_key]
+                    except KeyError:
+                        nwd_r = cap1
                     ncol_key = col_key
                     nwd_c = wd_c
                     wsum = nwd_r + wd_c
                 else:
                     ncol_key = col_key + wd_delta
-                    nwd_c = wd_get(ncol_key, cap1)
+                    try:
+                        nwd_c = wd_get[ncol_key]
+                    except KeyError:
+                        nwd_c = cap1
                     nrow_key = row_key
                     nwd_r = wd_r
                     wsum = wd_r + nwd_c
-                f = nd + (new_heur if new_heur >= wsum else wsum)
+                if wsum > new_heur:
+                    f = nd + wsum
                 if f > bound:
                     if f < nxt:
                         nxt = f
@@ -391,9 +595,9 @@ def solve_one(board):
     bound = eff0
     while True:
         if wd is None:
-            got = search(0, bound, blank, heur, -1)
+            got = search(0, bound, blank, heur, 0)
         else:
-            got = search(0, bound, blank, heur, -1,
+            got = search(0, bound, blank, heur, 0,
                          row_key, col_key, wd_r, wd_c)
         if got == -1:
             answer = bytes(path).decode()
@@ -410,27 +614,37 @@ def main():
     if len(sys.argv) >= 3:
         in_path, out_path = sys.argv[1], sys.argv[2]
     else:
-        names = sorted(n for n in os.listdir("/input") if n.endswith(".in"))
-        in_path = "/input/" + names[0]
-        out_path = "/output/" + names[0][:-3] + ".out"
+        name = sorted(n for n in os.listdir("/input")
+                      if n.endswith(".in"))[0]
+        in_path = "/input/" + name
+        out_path = "/output/" + name[:-3] + ".out"
     with open(in_path, "rb") as fh:
         nums = list(map(int, fh.read().split()))
-    boards = [tuple(nums[1 + 16 * i:17 + 16 * i]) for i in range(nums[0])]
+    boards = [tuple(nums[1 + 16 * i:17 + 16 * i])
+              for i in range(nums[0])]
     # Build the WD table only when estimated work (sum of
     # 1.35 ** initial heuristic over solvable boards, calibrated on
     # local batches) clearly outweighs the few-ms build. The estimate
     # pass also fills _PRE so solve_one does not recompute it.
     work = 0.0
     for board in boards:
-        if board == GOAL:
+        if board == GOAL or board in _PRE:
             continue
-        blank = _blank_if_solvable(board)
-        if blank >= 0:
-            heur = _initial_heur(list(board))
-            _PRE[board] = (blank, heur)
-            work += 1.35 ** heur
+        pre = _setup(board)
+        _PRE[board] = pre
+        if pre[0] >= 0:
+            work += 1.35 ** pre[1]
     if work >= 18000:
         _WD = _build_wd()
+        if work >= 50000:
+            # Specialized search generation costs a few ms and
+            # saves ~11% of WD search; only heavy inputs pay it
+            # back. Any failure leaves the generic search in place.
+            try:
+                exec(_SPEC_CODE, globals())
+                _build_spec()
+            except Exception:
+                pass
     lines = []
     for board in boards:
         answer = solve_one(board)
@@ -439,7 +653,6 @@ def main():
         fh.write("\n".join(lines))
         if lines:
             fh.write("\n")
-    fh.close()
     os._exit(0)
 
 
