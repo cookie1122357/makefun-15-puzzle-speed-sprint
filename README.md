@@ -15,22 +15,37 @@ already-solved board, or `unsolvable`.
 
 ## Method
 
-Iterative-deepening A* (IDA*) over the blank's moves, with:
+Iterative-deepening A* (IDA*) over the blank's moves, with the bound
+estimate `max(Manhattan + linear conflicts, walking distance)`:
 
-- **Manhattan distance + linear conflicts** as the estimate, updated
-  incrementally per move: Manhattan by a precomputed per-tile delta, and
-  linear conflicts by re-scoring only the pairs involving the moved tile.
-  A tile sliding along its row cannot change that row's conflict order
-  (it only crosses the blank), and likewise down a column, so conflicts
-  change only when a tile enters or leaves its home row or column — at
-  most three pairs to check. Moves whose f-value exceeds the bound are
-  pruned before the board is touched.
-- **Move order D, L, R, U** at every step, and the reverse of the previous
-  move is never tried, so the first solution found at the optimal bound is
-  the lexicographically first shortest sequence.
-- **Parity test up front**, so unsolvable boards are rejected without any
-  search.
-- **Per-board cache**, so a board repeated in a batch is solved once.
+- **Manhattan distance + linear conflicts**, updated incrementally per
+  move: Manhattan by a precomputed per-tile delta, and linear conflicts
+  by re-scoring only the pairs involving the moved tile (one bitmask
+  AND + popcount). A tile sliding along its row cannot change that
+  row's conflict order (it only crosses the blank), and likewise down
+  a column, so conflicts change only when a tile enters or leaves its
+  home row or column — at most three pairs to check.
+- **Walking distance** per axis (minimum moves along that axis to bring
+  every tile to its home line, ignoring the other axis), from one
+  shared partial-BFS table built lazily only when the batch looks heavy
+  enough; each move updates one abstraction key by a precomputed
+  integer delta.
+- **Move order D, L, R, U** at every step, and the reverse of the
+  previous move is never tried, so the first solution found at the
+  optimal bound is the lexicographically first shortest sequence.
+  Search functions take the remaining depth and return either the
+  minimum bound excess or a negative base-4 path code, so no path list
+  is maintained; the shared cell array is updated with two stores per
+  move (the blank value itself is never stored).
+- **Specialized search for heavy batches**: one generated function per
+  move pattern (moves unrolled, destination/letter/blank patched in as
+  code constants, per-tile entries and callees as default arguments),
+  gated on a workload estimate so light inputs never pay for it, with
+  the generic search as fallback.
+- **Per-board setup in one packed-table pass** (inversion parity,
+  Manhattan distance, linear conflicts, both walking-distance keys),
+  so unsolvable boards are rejected by parity before any search, and
+  a per-board cache solves a repeated board once.
 
 Pure Python 3 standard library, no network, no extra files. The output
 file is closed before an `os._exit(0)`, skipping interpreter shutdown.
@@ -41,11 +56,15 @@ file is closed before an `os._exit(0)`, skipping interpreter shutdown.
 python3 main.py examples/input.in examples/output.out
 ```
 
-Measured against the previous version on the same machine and boards
-(64-board batches, interleaved medians): pure solving is about 4.4×
-faster (time ratio 0.22–0.32 across scramble depths), and the public
-practice case runs in about 31 ms including interpreter start-up,
-against the 0.8 s per-test cap.
+Measured against the previous submitted version on the same machine
+and boards (64-board batches, interleaved ABBA medians, process CPU):
+pure solving is about 8.6% faster in total (walk20 +6.3%, walk26
++9.1%, walk30 +9.0%, mixed depths +8.3%), and compile+run end to end
+about 6.3% faster, against the 0.8 s per-test cap. Correctness:
+2,393 scrambled boards (0–34 steps, plus goal and duplicates) match
+the previous version exactly on all three search paths (plain,
+walking-distance, specialized), every solution simulates to the goal,
+and 500 unsolvable boards are all rejected by parity.
 
 ## Run it
 

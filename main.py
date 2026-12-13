@@ -20,7 +20,13 @@ the workload estimate in main, generic search otherwise). Moves run
 in D, L, R, U order with the reverse move banned, so the first
 solution at the optimal bound is the canonical lexicographically
 first shortest sequence. Unsolvable boards are rejected by parity
-before any search.
+before any search. Search functions take the remaining depth and
+return either the minimum bound excess or a negative base-4 path
+code; the shared cell array is updated with two stores per move
+(the blank value is never stored -- the blank cell keeps a stale
+tile while the blank is there, restored on return, and no read
+ever touches it: moves read the destination cell and conflict
+masks scan only the other cells of a line).
 """
 import os
 import sys
@@ -29,32 +35,30 @@ GOAL = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0)
 HOME_ROW = [0] + [(t - 1) // 4 for t in range(1, 16)]
 HOME_COL = [0] + [(t - 1) % 4 for t in range(1, 16)]
 
-# Per-board setup tables. _MD[tile][pos]: Manhattan distance.
-# _ROW_CODE[line][tile]: home column + 1 if the tile belongs to that
-# row, else 0 (likewise _COL_CODE); a line's four codes in base 5
-# index _LC, the line's linear-conflict contribution 2 * (conflict
-# pairs among its home-line tiles in line order). _RS/_CS[pos * 16 +
-# tile]: the walking-distance key bit for that tile at that cell
-# (row / column abstraction; blank counts as goal line 3). _PT maps
-# the blank to 16 for the inversion-parity loop.
-_MD = [[0] * 16 for _ in range(16)]
+# Per-board setup tables. _SET[pos * 16 + tile] packs that tile's
+# Manhattan distance at that cell (low 8 bits) and its two
+# walking-distance key bits (row abstraction at bit 8, column at
+# bit 64; blank counts as goal line 3), so one sum over the board
+# yields all three. _ROW_CODE[line][tile]: home column + 1 if the
+# tile belongs to that row, else 0 (likewise _COL_CODE); a line's
+# four codes in base 5 index _LC, the line's linear-conflict
+# contribution 2 * (conflict pairs among its home-line tiles in
+# line order).
 _ROW_CODE = [[0] * 16 for _ in range(4)]
 _COL_CODE = [[0] * 16 for _ in range(4)]
-_RS = [0] * 256
-_CS = [0] * 256
+_SET = [0] * 256
 for _t in range(1, 16):
-    _hr, _hc = HOME_ROW[_t], HOME_COL[_t]
-    _ROW_CODE[_hr][_t] = _hc + 1
-    _COL_CODE[_hc][_t] = _hr + 1
-    for _p in range(16):
-        _MD[_t][_p] = abs(_p // 4 - _hr) + abs(_p % 4 - _hc)
+    _ROW_CODE[HOME_ROW[_t]][_t] = HOME_COL[_t] + 1
+    _COL_CODE[HOME_COL[_t]][_t] = HOME_ROW[_t] + 1
 for _pos in range(16):
+    _pr, _pc = divmod(_pos, 4)
     for _t in range(16):
-        _RS[_pos * 16 + _t] = 1 << (3 * ((_pos // 4) * 4
-                                         + (HOME_ROW[_t] if _t else 3)) + 2)
-        _CS[_pos * 16 + _t] = 1 << (3 * ((_pos % 4) * 4
-                                         + (HOME_COL[_t] if _t else 3)) + 2)
-_PT = tuple(16 if t == 0 else t for t in range(16))
+        _hr = HOME_ROW[_t] if _t else 3
+        _hc = HOME_COL[_t] if _t else 3
+        _md = abs(_pr - _hr) + abs(_pc - _hc) if _t else 0
+        _SET[_pos * 16 + _t] = (_md
+                                | (1 << (3 * (_pr * 4 + _hr) + 10))
+                                | (1 << (3 * (_pc * 4 + _hc) + 66)))
 _BIT3 = tuple(1 << (3 * i) for i in range(16))
 # _LC as digit string: entry = 2 * digit (0..12), decoded by
 # translate at import; index is the line's four codes in base 5.
@@ -77,18 +81,19 @@ def _setup(board):
     odd), Manhattan distance, and both walking-distance keys;
     linear conflicts come from the _LC line table. Unsolvable
     boards still pay the pass, but skip the conflict lookups."""
-    seen = parity = heur = rk = ck = pos = 0
+    seen = parity = packed = pos = 0
     for t in board:
-        tt = _PT[t]
+        tt = t if t else 16
         parity ^= ((seen >> (tt + 1)).bit_count() & 1)
         seen |= 1 << tt
-        heur += _MD[t][pos]
-        rk += _RS[pos * 16 + t]
-        ck += _CS[pos * 16 + t]
-        pos += 1
+        packed += _SET[pos + t]
+        pos += 16
     blank = board.index(0)
     if not (parity ^ ((15 - blank) & 1) ^ ((4 - blank // 4) & 1)):
         return (-1, 0, 0, 0)
+    heur = packed & 255
+    rk = (packed >> 8) & ((1 << 56) - 1)
+    ck = packed >> 64
     b = board
     for line in range(4):
         rc = _ROW_CODE[line]
@@ -170,8 +175,6 @@ def _entries(vert, blank_line, dest_line, blank, wd_deltas=None):
 
     add_base = ((vert * 4 + blank_line) * 4 + tile_pos) * 4
     rem_base = ((vert * 4 + dest_line) * 4 + tile_pos) * 4
-    add_masks = tuple(_CM[add_base + home_pos[t]] for t in range(16))
-    rem_masks = tuple(_CM[rem_base + home_pos[t]] for t in range(16))
     out = []
     for tile in range(16):
         if tile:
@@ -181,11 +184,9 @@ def _entries(vert, blank_line, dest_line, blank, wd_deltas=None):
         else:
             delta = code = 0
         if code > 0:
-            c0, c1, c2 = add_cells
-            entry = (delta, 2, add_masks[tile], c0, c1, c2)
+            entry = (delta, 2, _CM[add_base + home_pos[tile]]) + add_cells
         elif code < 0:
-            c0, c1, c2 = rem_cells
-            entry = (delta, -2, rem_masks[tile], c0, c1, c2)
+            entry = (delta, -2, _CM[rem_base + home_pos[tile]]) + rem_cells
         else:
             entry = (delta, 0, 0, 0, 0, 0)
         out.append(entry + (wd_deltas[tile],)
@@ -209,7 +210,7 @@ def _build_moves_plain():
               for dest, letter, idx, undo, vert,
               blank_line, dest_line, blank in opts] for opts in MOVES]
     MOVES2P = [tuple(
-        tuple((dest, letter, undo + 1, entries)
+        tuple((dest, idx, undo + 1, entries)
               for dest, letter, undo, entries, idx in opts
               if idx != banned)
         for banned in (-1, 0, 1, 2, 3)) for opts in plain]
@@ -249,7 +250,7 @@ def _build_moves_wd():
                                    wd_deltas),
                           vert, idx))
         table.append(tuple(
-            tuple((dest, letter, undo + 1, entries, vert)
+            tuple((dest, idx, undo + 1, entries, vert)
                   for dest, letter, undo, entries, vert, idx in built
                   if idx != banned)
             for banned in (-1, 0, 1, 2, 3)))
@@ -282,7 +283,7 @@ def _build_wd():
                 dcode = (_BIT3[br * 4 + j] - _BIT3[nbr * 4 + j]
                          - _BIT3[br * 4 + 3] + _BIT3[nbr * 4 + 3])
                 opts.append(((dcode << 2) + (nbr - br),
-                             3 * (nbr * 4 + j) + 2))
+                             7 << (3 * (nbr * 4 + j) + 2)))
         trans.append(tuple(opts))
     goal = 0
     for i in range(4):
@@ -294,13 +295,14 @@ def _build_wd():
     while level and d < _WD_CAP:
         d += 1
         nxt = []
+        append = nxt.append
         for key in level:
-            for delta, shift in trans[key & 3]:
-                if (key >> shift) & 7:
+            for delta, mask in trans[key & 3]:
+                if key & mask:
                     nkey = key + delta
                     if nkey not in dist:
                         dist[nkey] = d
-                        nxt.append(nkey)
+                        append(nkey)
         level = nxt
     return dist
 
@@ -319,10 +321,9 @@ def _build_wd():
 # search in solve_one. The generator code below is kept in a
 # string and compiled only when the gate fires, so light inputs
 # do not pay its compile time at startup; it is plain readable
-# Python, exec'd into this module's globals. _CELLS/_PATH are
+# Python, exec'd into this module's globals. _CELLS is
 # shared scratch, reused across boards (solving is sequential).
 _CELLS = [0] * 16
-_PATH = []
 _SPEC = None
 
 _SPEC_CODE = r'''
@@ -331,76 +332,68 @@ import types
 
 _SPEC_BLOCK = {
     "V": """
-    tile = _cells[10001]
-    delta, code2, mask, c0, c1, c2, wd_delta = _e0[tile]
-    new_heur = heur + delta
-    if mask:
-        new_heur += code2 * ((_B[_cells[c0]] | _B16[_cells[c1]]
-                              | _B32[_cells[c2]]) & mask).bit_count()
-    f = nd + new_heur
-    if f <= bound or f < nxt:
-        nrow_key = row_key + wd_delta
+    t = _c[10001]
+    dl, cd, mk, c0, c1, c2, wdd = _e0[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        nk = rk + wdd
         try:
-            nwd_r = _wd[nrow_key]
+            nw = _w[nk]
         except KeyError:
-            nwd_r = CAP1
-        wsum = nwd_r + wd_c
-        if wsum > new_heur:
-            f = nd + wsum
-        if f > bound:
-            if f < nxt:
-                nxt = f
+            nw = CAP1
+        ws = nw + wc
+        if ws > nh:
+            f = ws - r
+        if f >= 0:
+            if f < nx:
+                nx = f
         else:
-            _append(20001)
-            if new_heur == 0:
-                return -1
-            _cells[30001] = tile
-            _cells[10001] = 0
-            got = _n0(nd, bound, new_heur, nrow_key, col_key,
-                      nwd_r, wd_c)
-            if got == -1:
-                return -1
-            if got < nxt:
-                nxt = got
-            _cells[10001] = tile
-            _cells[30001] = 0
-            _pop()
+            if nh == 0:
+                return -40001
+            _c[30001] = t
+            g = _n0(r - 1, nh, nk, ck,
+                      nw, wc)
+            _c[10001] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - 20001
+                nx = g
 """,
     "H": """
-    tile = _cells[10001]
-    delta, code2, mask, c0, c1, c2, wd_delta = _e0[tile]
-    new_heur = heur + delta
-    if mask:
-        new_heur += code2 * ((_B[_cells[c0]] | _B16[_cells[c1]]
-                              | _B32[_cells[c2]]) & mask).bit_count()
-    f = nd + new_heur
-    if f <= bound or f < nxt:
-        ncol_key = col_key + wd_delta
+    t = _c[10001]
+    dl, cd, mk, c0, c1, c2, wdd = _e0[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        nk = ck + wdd
         try:
-            nwd_c = _wd[ncol_key]
+            nw = _w[nk]
         except KeyError:
-            nwd_c = CAP1
-        wsum = wd_r + nwd_c
-        if wsum > new_heur:
-            f = nd + wsum
-        if f > bound:
-            if f < nxt:
-                nxt = f
+            nw = CAP1
+        ws = wr + nw
+        if ws > nh:
+            f = ws - r
+        if f >= 0:
+            if f < nx:
+                nx = f
         else:
-            _append(20001)
-            if new_heur == 0:
-                return -1
-            _cells[30001] = tile
-            _cells[10001] = 0
-            got = _n0(nd, bound, new_heur, row_key, ncol_key,
-                      wd_r, nwd_c)
-            if got == -1:
-                return -1
-            if got < nxt:
-                nxt = got
-            _cells[10001] = tile
-            _cells[30001] = 0
-            _pop()
+            if nh == 0:
+                return -40001
+            _c[30001] = t
+            g = _n0(r - 1, nh, rk, nk,
+                      wr, nw)
+            _c[10001] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - 20001
+                nx = g
 """,
 }
 
@@ -421,19 +414,19 @@ def _build_spec():
                 defaults = ",".join(
                     [f"_e{i}=None" for i in range(len(pattern))]
                     + [f"_n{i}=None" for i in range(len(pattern))]
-                    + ["_cells=None", "_append=None", "_pop=None",
-                       "_wd=None", "_B=None", "_B16=None",
+                    + ["_c=None", "_w=None", "_B=None", "_B16=None",
                        "_B32=None"])
                 body = "".join(
                     _SPEC_BLOCK[v].replace("10001", str(10001 + i))
                     .replace("20001", str(20001 + i))
+                    .replace("40001", str(40001 + i))
                     .replace("_e0", f"_e{i}").replace("_n0", f"_n{i}")
                     for i, v in enumerate(pattern))
-                source = (f"def tmpl(g, bound, heur, row_key, col_key,"
-                          f" wd_r, wd_c, {defaults}):\n"
-                          f"    nxt = 1073741824\n    nd = g + 1"
+                source = (f"def tmpl(r, h, rk, ck,"
+                          f" wr, wc, {defaults}):\n"
+                          f"    nx = 1073741824"
                           + body.replace("CAP1", str(_WD_CAP + 1))
-                          + "    return nxt\n")
+                          + "    return nx\n")
                 namespace = {}
                 exec(compile(source, "spec", "exec"), namespace)
                 tmpl = namespace["tmpl"]
@@ -441,14 +434,15 @@ def _build_spec():
             mapping = {30001: blank}
             for i, mv in enumerate(moves):
                 mapping[10001 + i] = mv[0]
-                mapping[20001 + i] = mv[1]
+                idx = mv[1]
+                mapping[20001 + i] = idx
+                mapping[-40001 - i] = -4 - idx
             consts = tuple(mapping.get(c, c) if type(c) is int else c
                            for c in tmpl.__code__.co_consts)
             code = tmpl.__code__.replace(co_consts=consts)
             defaults = tuple(
                 [mv[3] for mv in moves] + [None] * len(moves)
-                + [_CELLS, _PATH.append, _PATH.pop, _WD,
-                   _BIT, _BIT16, _BIT32])
+                + [_CELLS, _WD, _BIT, _BIT16, _BIT32])
             funcs[blank * 5 + banned] = types.FunctionType(
                 code, {}, f"spec{blank}_{banned}", defaults)
     for blank in range(16):
@@ -461,6 +455,17 @@ def _build_spec():
             fn.__defaults__ = tuple(defaults)
     _SPEC = funcs
 '''
+
+
+def _decode(got):
+    # Negative search result: -(base-4 path code), least
+    # significant digit first move, sentinel 1 above the last.
+    code = -got
+    out = []
+    while code > 1:
+        code, midx = divmod(code, 4)
+        out.append("DLRU"[midx])
+    return "".join(out)
 
 
 def solve_one(board):
@@ -480,8 +485,6 @@ def solve_one(board):
 
     cells = _CELLS
     cells[:] = board
-    path = _PATH
-    path.clear()
     wd = _WD if heur >= 14 else None
     if wd is not None:
         _build_moves_wd()
@@ -497,62 +500,58 @@ def solve_one(board):
         root = _SPEC[blank * 5]
         bound = eff0
         while True:
-            got = root(0, bound, heur, row_key, col_key, wd_r, wd_c)
-            if got == -1:
-                answer = bytes(path).decode()
+            got = root(bound, heur, row_key, col_key, wd_r, wd_c)
+            if got < 0:
+                answer = _decode(got)
                 _CACHE[board] = answer
                 return answer
             if got >= 1 << 30:
                 _CACHE[board] = None
                 return None
-            bound = got
+            bound += got + 1
 
     if wd is None:
-        def search(depth, bound, blank, heur, banned,
-                   cells=cells, path=path, moves=MOVES2P):
+        def search(rem, blank, heur, banned,
+                   cells=cells, moves=MOVES2P, B=_BIT, B16=_BIT16,
+                   B32=_BIT32):
             nxt = 1 << 30
-            nd = depth + 1
-            for dest, letter, undo, entries in moves[blank][banned]:
+            for dest, midx, undo, entries in moves[blank][banned]:
                 tile = cells[dest]
                 delta, code2, mask, c0, c1, c2 = entries[tile]
                 new_heur = heur + delta
                 if mask:
-                    present = _BIT[cells[c0]] | _BIT16[cells[c1]] | _BIT32[cells[c2]]
+                    present = B[cells[c0]] | B16[cells[c1]] | B32[cells[c2]]
                     new_heur += code2 * (present & mask).bit_count()
-                f = nd + new_heur
-                if f > bound:
+                f = new_heur - rem
+                if f >= 0:
                     if f < nxt:
                         nxt = f
                     continue
-                path.append(letter)
                 if new_heur == 0:
-                    return -1
+                    return -4 - midx
                 cells[blank] = tile
-                cells[dest] = 0
-                got = search(nd, bound, dest, new_heur, undo)
-                if got == -1:
-                    return -1
-                if got < nxt:
-                    nxt = got
+                got = search(rem - 1, dest, new_heur, undo)
                 cells[dest] = tile
-                cells[blank] = 0
-                path.pop()
+                if got < nxt:
+                    if got < 0:
+                        return got * 4 - midx
+                    nxt = got
             return nxt
     else:
-        def search(depth, bound, blank, heur, banned, row_key, col_key,
-                   wd_r, wd_c, cells=cells, path=path, moves=MOVES2,
-                   wd_get=wd, cap1=_WD_CAP + 1):
+        def search(rem, blank, heur, banned, row_key, col_key,
+                   wd_r, wd_c, cells=cells, moves=MOVES2,
+                   wd_get=wd, cap1=_WD_CAP + 1, B=_BIT, B16=_BIT16,
+                   B32=_BIT32):
             nxt = 1 << 30
-            nd = depth + 1
-            for dest, letter, undo, entries, vert in moves[blank][banned]:
+            for dest, midx, undo, entries, vert in moves[blank][banned]:
                 tile = cells[dest]
                 delta, code2, mask, c0, c1, c2, wd_delta = entries[tile]
                 new_heur = heur + delta
                 if mask:
-                    present = _BIT[cells[c0]] | _BIT16[cells[c1]] | _BIT32[cells[c2]]
+                    present = B[cells[c0]] | B16[cells[c1]] | B32[cells[c2]]
                     new_heur += code2 * (present & mask).bit_count()
-                f = nd + new_heur
-                if f > bound and f >= nxt:
+                f = new_heur - rem
+                if f >= nxt:
                     continue
                 if vert:
                     nrow_key = row_key + wd_delta
@@ -573,42 +572,38 @@ def solve_one(board):
                     nwd_r = wd_r
                     wsum = wd_r + nwd_c
                 if wsum > new_heur:
-                    f = nd + wsum
-                if f > bound:
+                    f = wsum - rem
+                if f >= 0:
                     if f < nxt:
                         nxt = f
                     continue
-                path.append(letter)
                 if new_heur == 0:
-                    return -1
+                    return -4 - midx
                 cells[blank] = tile
-                cells[dest] = 0
-                got = search(nd, bound, dest, new_heur, undo,
+                got = search(rem - 1, dest, new_heur, undo,
                              nrow_key, ncol_key, nwd_r, nwd_c)
-                if got == -1:
-                    return -1
-                if got < nxt:
-                    nxt = got
                 cells[dest] = tile
-                cells[blank] = 0
-                path.pop()
+                if got < nxt:
+                    if got < 0:
+                        return got * 4 - midx
+                    nxt = got
             return nxt
 
     bound = eff0
     while True:
         if wd is None:
-            got = search(0, bound, blank, heur, 0)
+            got = search(bound, blank, heur, 0)
         else:
-            got = search(0, bound, blank, heur, 0,
+            got = search(bound, blank, heur, 0,
                          row_key, col_key, wd_r, wd_c)
-        if got == -1:
-            answer = bytes(path).decode()
+        if got < 0:
+            answer = _decode(got)
             _CACHE[board] = answer
             return answer
         if got >= 1 << 30:
             _CACHE[board] = None
             return None
-        bound = got
+        bound += got + 1
 
 
 def main():
