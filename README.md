@@ -37,11 +37,14 @@ estimate `max(Manhattan + linear conflicts, walking distance)`:
   minimum bound excess or a negative base-4 path code, so no path list
   is maintained; the shared cell array is updated with two stores per
   move (the blank value itself is never stored).
-- **Specialized search for heavy batches**: one generated function per
-  move pattern (moves unrolled, destination/letter/blank patched in as
-  code constants, per-tile entries and callees as default arguments),
-  gated on a workload estimate so light inputs never pay for it, with
-  the generic search as fallback.
+- **Specialized plain search**: unrolled template functions (one per
+  move count, ordinary functions in the source so the stub carries
+  them precompiled) cloned per (blank, banned) pair with per-tile
+  entries, callees, destination cells and move indexes bound as
+  default arguments, gated on a workload estimate so light inputs
+  never pay assembly, with the generic search as fallback. The
+  walking-distance specialized search is kept only for inputs far
+  heavier than a final-shaped batch (see below).
 - **Per-board setup in one packed-table pass** (inversion parity,
   Manhattan distance, linear conflicts, both walking-distance keys),
   so unsolvable boards are rejected by parity before any search, and
@@ -53,16 +56,16 @@ file is closed before an `os._exit(0)`, skipping interpreter shutdown.
 bytecode blob compiled from the solver source, skipping source
 parse/compile time at cold start (measured locally at about 4.6 ms
 of the roughly 4.8 ms compile-plus-module-load cost per process);
-the identical source is embedded in the stub as a fallback for
-other interpreters or any load failure, and shipped readably as
-`puzzle_source.py`. The solver logic is unchanged from the previous
-submitted version; only the cold-start loading path differs. Baking
-the walking-distance table or the specialized-search templates into
-the stub was measured and dropped: the blob literals cost more
-stub-compile time than the builds they would replace on light
-inputs, and lowering the workload gates so single hard boards build
-those structures also measured negative (build cost exceeds the
-largest single-board search saving observed).
+the identical source is embedded in the stub (zlib-compressed,
+hex-encoded, decompressed only on the fallback path) for other
+interpreters or any load failure, and shipped readably as
+`puzzle_source.py`. The stub also carries the plain move table as
+a compressed marshal blob, decoded lazily only when the workload
+gate fires; the fallback source builds the identical table
+itself. Baking the walking-distance table into the stub was
+measured and dropped for final-shaped batches: decode plus
+specialized assembly cost more per process than the node savings
+repay there (see below).
 
 Why these choices, briefly: at this batch size the fixed costs
 (source compile, walking-distance table build, specialized-search
@@ -161,6 +164,32 @@ unchanged from the previous submitted version; the workload
 gates are calibrated on local batches and could misjudge an
 unusual hidden distribution, in which case the solver still
 answers correctly and only the fixed-cost tradeoff shifts.
+
+## Final-shaped batches
+
+The hidden tests are ten batches (270 boards, optimal length at
+most 30, one process per test, CPU scored net of a null-entry
+control). Simulating that distribution locally (four replicates
+of the ten stated test shapes, boards filtered by optimal
+length) showed the previous workload gate never fired there:
+every board took the generic plain path, and walking distance
+plus its specialized search, even with the table baked into the
+stub, saved less search time per process than its decode and
+assembly cost. The unrolled plain search keeps most of the
+per-node saving with assembly of about 0.2 ms and no table
+decode, so it is now the default path on final-shaped batches,
+gated on the same workload estimate; walking distance remains
+only for far heavier inputs. Measured cold, one fresh process
+per case, interleaved ABBA against the previous submitted
+version over the 40 simulated final cases: about 3.3% faster in
+total child CPU, about 10% faster net of the local null-entry
+floor, with every test shape positive in median; 64-board
+batches about 3% faster net, single boards unchanged.
+Differentially, 3,882 boards (scrambles, duplicates,
+unsolvable, simulated final cases and the public examples)
+produce byte-identical output through the stub, the readable
+source, the non-3.13 fallback and a corrupted-blob fallback.
+
 
 ## Run it
 
