@@ -1,49 +1,35 @@
 #!/usr/bin/env python3
 """Optimal 15-puzzle solver: canonical shortest sequence, D < L < R < U.
 
-IDA* with bound estimate max(Manhattan + linear conflicts, walking
-distance). Conflicts update incrementally: a tile sliding along its row
-cannot change that row's conflict order (it only crosses the blank),
-and likewise down a column, so conflicts change only when the tile
-enters/leaves its home row (vertical) or home column (horizontal) --
-at most three pairs, scored by one bitmask AND + popcount. Walking
-distance counts, per axis, the minimum moves along that axis needed to
-bring every tile to its home line, ignoring the other axis; both axes
-share one table, built lazily by partial BFS only when the input looks
-heavy enough, and each move updates one abstraction key by a
-precomputed integer delta. Move tables are pre-filtered by the banned
-reverse move and pack per-tile deltas into one tuple. Per-board setup
-(parity, initial heuristic, both walking-distance keys) is one table
-lookup pass. Heavy inputs additionally get a specialized unrolled
-search generated per move pattern (see _SPEC_CODE below; gated on
-the workload estimate in main, generic search otherwise). Moves run
-in D, L, R, U order with the reverse move banned, so the first
-solution at the optimal bound is the canonical lexicographically
-first shortest sequence. Unsolvable boards are rejected by parity
-before any search. Search functions take the remaining depth and
-return either the minimum bound excess or a negative base-4 path
-code; the shared cell array is updated with two stores per move
-(the blank value is never stored -- the blank cell keeps a stale
-tile while the blank is there, restored on return, and no read
-ever touches it: moves read the destination cell and conflict
-masks scan only the other cells of a line).
-
-Round-6 notes (measured against the previous submitted version,
-same machine, same 64-board batches, interleaved ABBA medians):
-returning the path as a negative base-4 integer instead of
-maintaining a path list, passing the remaining depth instead of
-depth plus bound, shortening the generated template names so the
-specialized search compiles cheaper, checking walking-distance
-BFS neighbours with a mask instead of a shift, packing the
-per-board setup into one table sum, and storing the moved tile
-only twice per node together gave about 8.6% faster pure solving
-and about 6.3% faster compile-plus-run end to end, with every
-batch class positive. Ideas measured and dropped this round:
-skipping the conflict mask on a preliminary bound check, a
-length-only specialized template, heuristic-ordered two-phase
-search with lexicographic reconstruction, a shallower walking
-distance cap, disabling the garbage collector, and a
-list-indexed walking-distance transition table.
+IDA* with bound estimate Manhattan + linear conflicts on
+final-shaped batches, plus walking distance on far heavier
+inputs. Conflicts update incrementally: a tile sliding along
+its row cannot change that row's conflict order (it only
+crosses the blank), and likewise down a column, so conflicts
+change only when the tile enters/leaves its home row
+(vertical) or home column (horizontal) -- at most three
+pairs, scored by one bitmask AND + popcount. Move tables are
+pre-filtered by the banned reverse move and pack per-tile
+deltas into one tuple. Per-board setup (parity, initial
+heuristic, both walking-distance keys) is one table lookup
+pass. The plain search is specialized by unrolled template
+functions cloned per (blank, banned) pair (see _PT1.._PT4
+below; gated on the workload estimate in main, generic search
+otherwise). Walking distance (per axis, one shared partial-BFS
+table) and its specialized search are kept only for inputs far
+heavier than a final-shaped batch: on final-shaped batches
+(at most 64 boards, optimal length at most 30, ten tests) the
+table decode/build and specialized assembly cost more per
+process than the node savings repay, measured locally, while
+the unrolled plain search keeps the per-node saving without
+that fixed cost. Moves run in D, L, R, U order with the
+reverse move banned, so the first solution at the optimal
+bound is the canonical lexicographically first shortest
+sequence. Unsolvable boards are rejected by parity before any
+search. Search functions take the remaining depth and return
+either the minimum bound excess or a negative base-4 path
+code; the shared cell array is updated with two stores per
+move (the blank value itself is never stored).
 """
 import os
 import sys
@@ -63,31 +49,83 @@ HOME_COL = [0] + [(t - 1) % 4 for t in range(1, 16)]
 # line order).
 _ROW_CODE = [[0] * 16 for _ in range(4)]
 _COL_CODE = [[0] * 16 for _ in range(4)]
-_SET = [0] * 256
+# _SET values baked as a literal (formula: md | 1 <<
+# (3 * (pos_row * 4 + home_row) + 10) | 1 <<
+# (3 * (pos_col * 4 + home_col) + 66), blank home line 3)
+# so module load skips the build loop.
+_SET = (
+    37778931862957162233856,73786976294838207488,590295810358705652737,4722366482869645214722,
+    37778931862957161710595,73786976294838214657,590295810358705659906,4722366482869645221891,
+    37778931862957161717764,73786976294838272002,590295810358705717251,4722366482869645279236,
+    37778931862957161775109,73786976294838730755,590295810358706176004,4722366482869645737989,
+    154742504910672534362914816,302231454903657293677569,2417851639229258349413376,19342813113834066795299841,
+    154742504910672534362391554,302231454903657293684738,2417851639229258349420545,19342813113834066795307010,
+    154742504910672534362398723,302231454903657293742083,2417851639229258349477890,19342813113834066795364355,
+    154742504910672534362456068,302231454903657294200836,2417851639229258349936643,19342813113834066795823108,
+    633825300114114700748352126976,1237940039285380274899125250,9903520314283042199192994817,79228162514264337593543951360,
+    633825300114114700748351603713,1237940039285380274899132419,9903520314283042199193001986,79228162514264337593543958529,
+    633825300114114700748351610882,1237940039285380274899189764,9903520314283042199193059331,79228162514264337593544015874,
+    633825300114114700748351668227,1237940039285380274899648517,9903520314283042199193518084,79228162514264337593544474627,
+    2596148429267413814265248165134336,5070602400912917605986812822531,40564819207303340847894502573058,324518553658426726783156020577281,
+    2596148429267413814265248164611072,5070602400912917605986812829700,40564819207303340847894502580227,324518553658426726783156020584450,
+    2596148429267413814265248164618241,5070602400912917605986812887045,40564819207303340847894502637572,324518553658426726783156020641795,
+    2596148429267413814265248164675586,5070602400912917605986813345798,40564819207303340847894503096325,324518553658426726783156021100548,
+    37778931862959309193216,73786976294842400769,590295810358709846018,4722366482869649408003,
+    37778931862957165903876,73786976294871760896,590295810358739206145,4722366482869678768130,
+    37778931862957195264003,73786976295106641921,590295810358974087170,4722366482869913649155,
+    37778931862957430145028,73786976296985690114,590295810360853135363,4722366482871792697348,
+    154742504910672536509874176,302231454903657297870850,2417851639229258353606657,19342813113834066799493122,
+    154742504910672534366584835,302231454903657327230977,2417851639229258382966784,19342813113834066828853249,
+    154742504910672534395944962,302231454903657562112002,2417851639229258617847809,19342813113834067063734274,
+    154742504910672534630825987,302231454903659441160195,2417851639229260496896002,19342813113834068942782467,
+    633825300114114700750499086336,1237940039285380274903318531,9903520314283042199197188098,79228162514264337593548144641,
+    633825300114114700748355796994,1237940039285380274932678658,9903520314283042199226548225,79228162514264337593577504768,
+    633825300114114700748385157121,1237940039285380275167559683,9903520314283042199461429250,79228162514264337593812385793,
+    633825300114114700748620038146,1237940039285380277046607876,9903520314283042201340477443,79228162514264337595691433986,
+    2596148429267413814265250312093696,5070602400912917605986817015812,40564819207303340847894506766339,324518553658426726783156024770562,
+    2596148429267413814265248168804353,5070602400912917605986846375939,40564819207303340847894536126466,324518553658426726783156054130689,
+    2596148429267413814265248198164480,5070602400912917605987081256964,40564819207303340847894771007491,324518553658426726783156289011714,
+    2596148429267413814265248433045505,5070602400912917605988960305157,40564819207303340847896650055684,324518553658426726783158168059907,
+    37778931871753254731776,73786976312018075650,590295810375885520899,4722366482886825082884,
+    37778931862974341578757,73786976432277159937,590295810496144605186,4722366483007084167171,
+    37778931863094600663044,73786977394349834240,590295811458217279489,4722366483969156841474,
+    37778931864056673337347,73786985090931228673,590295819154798673922,4722366491665738235907,
+    154742504910681330455412736,302231454903674473545731,2417851639229275529281538,19342813113834083975168003,
+    154742504910672551542259716,302231454903794732630018,2417851639229395788365825,19342813113834204234252290,
+    154742504910672671801344003,302231454904756805304321,2417851639230357861040128,19342813113835166306926593,
+    154742504910673633874018306,302231454912453386698754,2417851639238054442434561,19342813113842862888321026,
+    633825300114114709544444624896,1237940039285380292078993412,9903520314283042216372862979,79228162514264337610723819522,
+    633825300114114700765531471875,1237940039285380412338077699,9903520314283042336631947266,79228162514264337730982903809,
+    633825300114114700885790556162,1237940039285381374410752002,9903520314283043298704621569,79228162514264338693055578112,
+    633825300114114701847863230465,1237940039285389070992146435,9903520314283050995286016002,79228162514264346389636972545,
+    2596148429267413814274044257632256,5070602400912917606003992690693,40564819207303340847911682441220,324518553658426726783173200445443,
+    2596148429267413814265265344479234,5070602400912917606124251774980,40564819207303340848031941525507,324518553658426726783293459529730,
+    2596148429267413814265385603563521,5070602400912917607086324449283,40564819207303340848994014199810,324518553658426726784255532204033,
+    2596148429267413814266347676237824,5070602400912917614782905843716,40564819207303340856690595594243,324518553658426726791952113598466,
+    37778967891754180673536,73787046663582384131,590295880727449829380,4722366553238389391365,
+    37778931933325905887238,73787539244791627778,590296373308659073027,4722367045819598635012,
+    37778932425907115130885,73791479894465576961,590300313958333022210,4722370986469272584195,
+    37778936366556789080068,73823005091857170432,590331839155724615681,4722402511666664177666,
+    154742504946701331381354496,302231454974026037854212,2417851639299627093590019,19342813113904435539476484,
+    154742504910742903106568197,302231455466607247097859,2417851639792208302833666,19342813114397016748720131,
+    154742504911235484315811844,302231459407256921047042,2417851643732857976782849,19342813118337666422669314,
+    154742504915176133989761027,302231490932454312640513,2417851675258055368376320,19342813149862863814262785,
+    633825300114150729545370566656,1237940039285450643643301893,9903520314283112567937171460,79228162514264407962288128003,
+    633825300114114771117095780356,1237940039285943224852545540,9903520314283605149146415107,79228162514264900543497371650,
+    633825300114115263698305024003,1237940039289883874526494723,9903520314287545798820364290,79228162514268841193171320833,
+    633825300114119204347978973186,1237940039321409071918088194,9903520314319070996211957761,79228162514300366390562914304,
+    2596148429267413850294045183574016,5070602400912917676355556999174,40564819207303340918263246749701,324518553658426726853524764753924,
+    2596148429267413814335616908787715,5070602400912918168936766242821,40564819207303341410844455993348,324518553658426727346105973997571,
+    2596148429267413814828198118031362,5070602400912922109586440192004,40564819207303345351494129942531,324518553658426731286755647946754,
+    2596148429267413818768847791980545,5070602400912953634783831785475,40564819207303376876691521536002,324518553658426762811953039540225,
+)
 for _t in range(1, 16):
     _ROW_CODE[HOME_ROW[_t]][_t] = HOME_COL[_t] + 1
     _COL_CODE[HOME_COL[_t]][_t] = HOME_ROW[_t] + 1
-for _pos in range(16):
-    _pr, _pc = divmod(_pos, 4)
-    for _t in range(16):
-        _hr = HOME_ROW[_t] if _t else 3
-        _hc = HOME_COL[_t] if _t else 3
-        _md = abs(_pr - _hr) + abs(_pc - _hc) if _t else 0
-        _SET[_pos * 16 + _t] = (_md
-                                | (1 << (3 * (_pr * 4 + _hr) + 10))
-                                | (1 << (3 * (_pc * 4 + _hc) + 66)))
 _BIT3 = tuple(1 << (3 * i) for i in range(16))
-# _LC as digit string: entry = 2 * digit (0..12), decoded by
-# translate at import; index is the line's four codes in base 5.
-_LC = ('0000000111000110000100000001110022211233112231122200011001220002211123111220000100112000120000211112'
-    '0000000111000110000100000001110022211233112231122200222003332245522445224441123311344223553345633455'
-    '1122311334223452233533445112221133322344223342233300011001220002211123111220012200233112442234522344'
-    '0002200133000332224522244111231123411134222353334511122112331113322234222330000100112000120000211112'
-    '0011200223112341122422334000120012300023111242223400002001130001300003222241111211223111231111322223'
-    '0000000111000110000100000001110022211233112231122200011001220002211123111220000100112000120000211112'
-    '0000000111000110000100000').encode().translate(
-    bytes(2 * (i - 48) if 48 <= i <= 54 else 0
-          for i in range(256)))
+# _LC baked as bytes: entry = 2 * (conflict pairs), index is
+# the line's four codes in base 5.
+_LC = b'\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x00\x00\x00\x02\x02\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x00\x00\x04\x04\x04\x02\x02\x04\x06\x06\x02\x02\x04\x04\x06\x02\x02\x04\x04\x04\x00\x00\x00\x02\x02\x00\x00\x02\x04\x04\x00\x00\x00\x04\x04\x02\x02\x02\x04\x06\x02\x02\x02\x04\x04\x00\x00\x00\x00\x02\x00\x00\x02\x02\x04\x00\x00\x00\x02\x04\x00\x00\x00\x00\x04\x02\x02\x02\x02\x04\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x00\x00\x00\x02\x02\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x00\x00\x04\x04\x04\x02\x02\x04\x06\x06\x02\x02\x04\x04\x06\x02\x02\x04\x04\x04\x00\x00\x04\x04\x04\x00\x00\x06\x06\x06\x04\x04\x08\n\n\x04\x04\x08\x08\n\x04\x04\x08\x08\x08\x02\x02\x04\x06\x06\x02\x02\x06\x08\x08\x04\x04\x06\n\n\x06\x06\x08\n\x0c\x06\x06\x08\n\n\x02\x02\x04\x04\x06\x02\x02\x06\x06\x08\x04\x04\x06\x08\n\x04\x04\x06\x06\n\x06\x06\x08\x08\n\x02\x02\x04\x04\x04\x02\x02\x06\x06\x06\x04\x04\x06\x08\x08\x04\x04\x06\x06\x08\x04\x04\x06\x06\x06\x00\x00\x00\x02\x02\x00\x00\x02\x04\x04\x00\x00\x00\x04\x04\x02\x02\x02\x04\x06\x02\x02\x02\x04\x04\x00\x00\x02\x04\x04\x00\x00\x04\x06\x06\x02\x02\x04\x08\x08\x04\x04\x06\x08\n\x04\x04\x06\x08\x08\x00\x00\x00\x04\x04\x00\x00\x02\x06\x06\x00\x00\x00\x06\x06\x04\x04\x04\x08\n\x04\x04\x04\x08\x08\x02\x02\x02\x04\x06\x02\x02\x04\x06\x08\x02\x02\x02\x06\x08\x04\x04\x04\x06\n\x06\x06\x06\x08\n\x02\x02\x02\x04\x04\x02\x02\x04\x06\x06\x02\x02\x02\x06\x06\x04\x04\x04\x06\x08\x04\x04\x04\x06\x06\x00\x00\x00\x00\x02\x00\x00\x02\x02\x04\x00\x00\x00\x02\x04\x00\x00\x00\x00\x04\x02\x02\x02\x02\x04\x00\x00\x02\x02\x04\x00\x00\x04\x04\x06\x02\x02\x04\x06\x08\x02\x02\x04\x04\x08\x04\x04\x06\x06\x08\x00\x00\x00\x02\x04\x00\x00\x02\x04\x06\x00\x00\x00\x04\x06\x02\x02\x02\x04\x08\x04\x04\x04\x06\x08\x00\x00\x00\x00\x04\x00\x00\x02\x02\x06\x00\x00\x00\x02\x06\x00\x00\x00\x00\x06\x04\x04\x04\x04\x08\x02\x02\x02\x02\x04\x02\x02\x04\x04\x06\x02\x02\x02\x04\x06\x02\x02\x02\x02\x06\x04\x04\x04\x04\x06\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x00\x00\x00\x02\x02\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x00\x00\x04\x04\x04\x02\x02\x04\x06\x06\x02\x02\x04\x04\x06\x02\x02\x04\x04\x04\x00\x00\x00\x02\x02\x00\x00\x02\x04\x04\x00\x00\x00\x04\x04\x02\x02\x02\x04\x06\x02\x02\x02\x04\x04\x00\x00\x00\x00\x02\x00\x00\x02\x02\x04\x00\x00\x00\x02\x04\x00\x00\x00\x00\x04\x02\x02\x02\x02\x04\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x00\x00\x00\x02\x02\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00'
 
 
 # Setup cost matters most on light batches, where it can be a
@@ -505,6 +543,274 @@ def _build_spec():
 '''
 
 
+# Specialized plain search: unrolled template per move count
+# (blank cell with a banned reverse move has 1-4 moves in
+# D, L, R, U order), cloned per (blank, banned) pair with
+# per-tile entries, callees, destination cells, move indexes
+# and the blank cell bound as default arguments. Templates are
+# ordinary functions in this source, so the marshal stub carries
+# them precompiled and assembly is eighty function clones with
+# no runtime source generation. This removes the move-list loop,
+# move tuple unpack and banned-move filtering from the hot loop
+# on every board, without the walking-distance table's decode
+# cost; main gates assembly on the workload estimate.
+_PSPEC = None
+
+def _PT1(r, h, _e0=None,_n0=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_i0=0,_b=0):
+    nx = 1073741824
+    t = _c[_d0]
+    dl, cd, mk, c0, c1, c2 = _e0[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i0
+            _c[_b] = t
+            g = _n0(r - 1, nh)
+            _c[_d0] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i0
+                nx = g
+    return nx
+
+def _PT2(r, h, _e0=None,_e1=None,_n0=None,_n1=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_d1=0,_i0=0,_i1=0,_b=0):
+    nx = 1073741824
+    t = _c[_d0]
+    dl, cd, mk, c0, c1, c2 = _e0[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i0
+            _c[_b] = t
+            g = _n0(r - 1, nh)
+            _c[_d0] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i0
+                nx = g
+
+    t = _c[_d1]
+    dl, cd, mk, c0, c1, c2 = _e1[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i1
+            _c[_b] = t
+            g = _n1(r - 1, nh)
+            _c[_d1] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i1
+                nx = g
+    return nx
+
+def _PT3(r, h, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_d1=0,_d2=0,_i0=0,_i1=0,_i2=0,_b=0):
+    nx = 1073741824
+    t = _c[_d0]
+    dl, cd, mk, c0, c1, c2 = _e0[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i0
+            _c[_b] = t
+            g = _n0(r - 1, nh)
+            _c[_d0] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i0
+                nx = g
+
+    t = _c[_d1]
+    dl, cd, mk, c0, c1, c2 = _e1[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i1
+            _c[_b] = t
+            g = _n1(r - 1, nh)
+            _c[_d1] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i1
+                nx = g
+
+    t = _c[_d2]
+    dl, cd, mk, c0, c1, c2 = _e2[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i2
+            _c[_b] = t
+            g = _n2(r - 1, nh)
+            _c[_d2] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i2
+                nx = g
+    return nx
+
+def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n3=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_d1=0,_d2=0,_d3=0,_i0=0,_i1=0,_i2=0,_i3=0,_b=0):
+    nx = 1073741824
+    t = _c[_d0]
+    dl, cd, mk, c0, c1, c2 = _e0[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i0
+            _c[_b] = t
+            g = _n0(r - 1, nh)
+            _c[_d0] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i0
+                nx = g
+
+    t = _c[_d1]
+    dl, cd, mk, c0, c1, c2 = _e1[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i1
+            _c[_b] = t
+            g = _n1(r - 1, nh)
+            _c[_d1] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i1
+                nx = g
+
+    t = _c[_d2]
+    dl, cd, mk, c0, c1, c2 = _e2[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i2
+            _c[_b] = t
+            g = _n2(r - 1, nh)
+            _c[_d2] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i2
+                nx = g
+
+    t = _c[_d3]
+    dl, cd, mk, c0, c1, c2 = _e3[t]
+    nh = h + dl
+    if mk:
+        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
+                              | _B32[_c[c2]]) & mk).bit_count()
+    f = nh - r
+    if f < nx:
+        if f >= 0:
+            nx = f
+        else:
+            if nh == 0:
+                return -4 - _i3
+            _c[_b] = t
+            g = _n3(r - 1, nh)
+            _c[_d3] = t
+            if g < nx:
+                if g < 0:
+                    return g * 4 - _i3
+                nx = g
+    return nx
+
+_PTEMPLATES = (None, _PT1, _PT2, _PT3, _PT4)
+
+
+def _build_pspec():
+    global _PSPEC
+    if _PSPEC is not None:
+        return
+    _build_moves_plain()
+    func_type = (lambda: 0).__class__
+    cells, bit, bit16, bit32 = _CELLS, _BIT, _BIT16, _BIT32
+    funcs = [None] * 80
+    for blank in range(16):
+        for banned in range(5):
+            moves = MOVES2P[blank][banned]
+            tmpl = _PTEMPLATES[len(moves)]
+            defaults = tuple(
+                [mv[3] for mv in moves] + [None] * len(moves)
+                + [cells, bit, bit16, bit32]
+                + [mv[0] for mv in moves] + [mv[1] for mv in moves]
+                + [blank])
+            funcs[blank * 5 + banned] = func_type(
+                tmpl.__code__, {}, "pspec", defaults)
+    for blank in range(16):
+        for banned in range(5):
+            moves = MOVES2P[blank][banned]
+            fn = funcs[blank * 5 + banned]
+            defaults = list(fn.__defaults__)
+            for i, mv in enumerate(moves):
+                defaults[len(moves) + i] = funcs[mv[0] * 5 + mv[2]]
+            fn.__defaults__ = tuple(defaults)
+    _PSPEC = funcs
+
+
 def _decode(got):
     # Negative search result: -(base-4 path code), least
     # significant digit first move, sentinel 1 above the last.
@@ -533,6 +839,19 @@ def solve_one(board):
 
     cells = _CELLS
     cells[:] = board
+    if _PSPEC is not None and _SPEC is None:
+        root = _PSPEC[blank * 5]
+        bound = heur
+        while True:
+            got = root(bound, heur)
+            if got < 0:
+                answer = _decode(got)
+                _CACHE[board] = answer
+                return answer
+            if got >= 1 << 30:
+                _CACHE[board] = None
+                return None
+            bound += got + 1
     wd = _WD if heur >= 14 else None
     if wd is not None:
         _build_moves_wd()
@@ -655,7 +974,7 @@ def solve_one(board):
 
 
 def main():
-    global _WD
+    global _WD, MOVES2P, _PSPEC, _SPEC
     if len(sys.argv) >= 3:
         in_path, out_path = sys.argv[1], sys.argv[2]
     else:
@@ -672,6 +991,7 @@ def main():
     # local batches) clearly outweighs the few-ms build. The estimate
     # pass also fills _PRE so solve_one does not recompute it.
     work = 0.0
+    max_heur = 0
     for board in boards:
         if board == GOAL or board in _PRE:
             continue
@@ -679,17 +999,39 @@ def main():
         _PRE[board] = pre
         if pre[0] >= 0:
             work += 1.35 ** pre[1]
-    if work >= 18000:
-        _WD = _build_wd()
-        if work >= 50000:
-            # Specialized search generation costs a few ms and
-            # saves ~11% of WD search; only heavy inputs pay it
-            # back. Any failure leaves the generic search in place.
-            try:
-                exec(_SPEC_CODE, globals())
-                _build_spec()
-            except Exception:
-                pass
+            if pre[1] > max_heur:
+                max_heur = pre[1]
+    # Assemble the specialized plain search when the workload
+    # estimate (sum of 1.35 ** initial heuristic, calibrated on
+    # final-shaped batches: at most 64 boards, optimal length at
+    # most 30) says the unrolled search repays assembly; a few
+    # deep boards repay it at lower total work. The stub may
+    # inject the plain move table as a compressed marshal blob
+    # (_P, generated by _build_moves_plain below) so a cold start
+    # skips rebuilding it; without injection the identical table
+    # is built here. Any failure leaves the generic search.
+    if work >= 30000:
+        # Far heavier than any final-shaped batch (64 deep boards):
+        # walking distance plus the specialized WD search repay
+        # their build costs many times over there, so keep that
+        # path for such inputs even though the final-shaped
+        # batches above never reach it.
+        try:
+            _WD = _build_wd()
+            exec(_SPEC_CODE, globals())
+            _build_spec()
+        except Exception:
+            _WD = None
+            globals()['_SPEC'] = None
+    if _SPEC is None and (work >= 2000
+                          or (len(boards) <= 8 and max_heur >= 20)):
+        try:
+            if globals().get('_P') is not None and MOVES2P is None:
+                globals()['MOVES2P'] = _marshal.loads(
+                    _zlib.decompress(_P))
+            _build_pspec()
+        except Exception:
+            globals()['_PSPEC'] = None
     lines = []
     for board in boards:
         answer = solve_one(board)
