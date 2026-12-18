@@ -422,8 +422,9 @@ _SPEC_BLOCK = {
     dl, cd, mk, c0, c1, c2, wdd = _e0[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         nk = rk + wdd
@@ -454,8 +455,9 @@ _SPEC_BLOCK = {
     dl, cd, mk, c0, c1, c2, wdd = _e0[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         nk = ck + wdd
@@ -555,15 +557,38 @@ def _build_spec():
 # on every board, without the walking-distance table's decode
 # cost; main gates assembly on the workload estimate.
 _PSPEC = None
+# Goal-perimeter Bloom filter: bits for every board within
+# exact distance 16 of the goal (241,707 states in 2^20 bits,
+# ~21% false positives, no false negatives). The plain search
+# probes it once when remaining depth is exactly 16: a clear
+# bit proves distance > 16 and prunes the whole subtree below
+# (returning excess 1, i.e. the next IDA bound is at least
+# bound + 2 by parity); a set bit (true member or false
+# positive) simply continues the ordinary search, so the
+# canonical D<L<R<U order is untouched. The packed board key
+# (one nibble per cell) is carried through the templates and
+# updated per move as key ^ tile * ((1 << 4*blank) |
+# (1 << 4*dest)). Bits are injected by the stub as _BLOOM_B64
+# (base64) and decoded in main only when the workload gate
+# says the saving repays the decode; without injection the
+# all-ones fallback never prunes and stays correct.
+_BLOOM_BITS = None
+_BLOOM_SHIFT = 44
+_BLOOM_MASK = (1 << 20) - 1
 
-def _PT1(r, h, _e0=None,_n0=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_i0=0,_b=0):
+def _PT1(r, h, key, _e0=None,_n0=None,_c=None,_B=None,_B16=None,_B32=None,_bits=None,_shift=0,_mask=0,_d0=0,_i0=0,_m0=0,_b=0):
+    if r == 16:
+        idx = ((key * 11400714819323198485) >> _shift) & _mask
+        if not (_bits[idx >> 3] >> (idx & 7)) & 1:
+            return 1
     nx = 1073741824
     t = _c[_d0]
     dl, cd, mk, c0, c1, c2 = _e0[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -572,7 +597,7 @@ def _PT1(r, h, _e0=None,_n0=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_i0=0
             if nh == 0:
                 return -4 - _i0
             _c[_b] = t
-            g = _n0(r - 1, nh)
+            g = _n0(r - 1, nh, key ^ t * _m0)
             _c[_d0] = t
             if g < nx:
                 if g < 0:
@@ -580,14 +605,19 @@ def _PT1(r, h, _e0=None,_n0=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_i0=0
                 nx = g
     return nx
 
-def _PT2(r, h, _e0=None,_e1=None,_n0=None,_n1=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_d1=0,_i0=0,_i1=0,_b=0):
+def _PT2(r, h, key, _e0=None,_e1=None,_n0=None,_n1=None,_c=None,_B=None,_B16=None,_B32=None,_bits=None,_shift=0,_mask=0,_d0=0,_d1=0,_i0=0,_i1=0,_m0=0,_m1=0,_b=0):
+    if r == 16:
+        idx = ((key * 11400714819323198485) >> _shift) & _mask
+        if not (_bits[idx >> 3] >> (idx & 7)) & 1:
+            return 1
     nx = 1073741824
     t = _c[_d0]
     dl, cd, mk, c0, c1, c2 = _e0[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -596,7 +626,7 @@ def _PT2(r, h, _e0=None,_e1=None,_n0=None,_n1=None,_c=None,_B=None,_B16=None,_B3
             if nh == 0:
                 return -4 - _i0
             _c[_b] = t
-            g = _n0(r - 1, nh)
+            g = _n0(r - 1, nh, key ^ t * _m0)
             _c[_d0] = t
             if g < nx:
                 if g < 0:
@@ -607,8 +637,9 @@ def _PT2(r, h, _e0=None,_e1=None,_n0=None,_n1=None,_c=None,_B=None,_B16=None,_B3
     dl, cd, mk, c0, c1, c2 = _e1[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -617,7 +648,7 @@ def _PT2(r, h, _e0=None,_e1=None,_n0=None,_n1=None,_c=None,_B=None,_B16=None,_B3
             if nh == 0:
                 return -4 - _i1
             _c[_b] = t
-            g = _n1(r - 1, nh)
+            g = _n1(r - 1, nh, key ^ t * _m1)
             _c[_d1] = t
             if g < nx:
                 if g < 0:
@@ -625,14 +656,19 @@ def _PT2(r, h, _e0=None,_e1=None,_n0=None,_n1=None,_c=None,_B=None,_B16=None,_B3
                 nx = g
     return nx
 
-def _PT3(r, h, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_d1=0,_d2=0,_i0=0,_i1=0,_i2=0,_b=0):
+def _PT3(r, h, key, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=None,_B16=None,_B32=None,_bits=None,_shift=0,_mask=0,_d0=0,_d1=0,_d2=0,_i0=0,_i1=0,_i2=0,_m0=0,_m1=0,_m2=0,_b=0):
+    if r == 16:
+        idx = ((key * 11400714819323198485) >> _shift) & _mask
+        if not (_bits[idx >> 3] >> (idx & 7)) & 1:
+            return 1
     nx = 1073741824
     t = _c[_d0]
     dl, cd, mk, c0, c1, c2 = _e0[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -641,7 +677,7 @@ def _PT3(r, h, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=
             if nh == 0:
                 return -4 - _i0
             _c[_b] = t
-            g = _n0(r - 1, nh)
+            g = _n0(r - 1, nh, key ^ t * _m0)
             _c[_d0] = t
             if g < nx:
                 if g < 0:
@@ -652,8 +688,9 @@ def _PT3(r, h, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=
     dl, cd, mk, c0, c1, c2 = _e1[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -662,7 +699,7 @@ def _PT3(r, h, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=
             if nh == 0:
                 return -4 - _i1
             _c[_b] = t
-            g = _n1(r - 1, nh)
+            g = _n1(r - 1, nh, key ^ t * _m1)
             _c[_d1] = t
             if g < nx:
                 if g < 0:
@@ -673,8 +710,9 @@ def _PT3(r, h, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=
     dl, cd, mk, c0, c1, c2 = _e2[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -683,7 +721,7 @@ def _PT3(r, h, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=
             if nh == 0:
                 return -4 - _i2
             _c[_b] = t
-            g = _n2(r - 1, nh)
+            g = _n2(r - 1, nh, key ^ t * _m2)
             _c[_d2] = t
             if g < nx:
                 if g < 0:
@@ -691,14 +729,19 @@ def _PT3(r, h, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=
                 nx = g
     return nx
 
-def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n3=None,_c=None,_B=None,_B16=None,_B32=None,_d0=0,_d1=0,_d2=0,_d3=0,_i0=0,_i1=0,_i2=0,_i3=0,_b=0):
+def _PT4(r, h, key, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n3=None,_c=None,_B=None,_B16=None,_B32=None,_bits=None,_shift=0,_mask=0,_d0=0,_d1=0,_d2=0,_d3=0,_i0=0,_i1=0,_i2=0,_i3=0,_m0=0,_m1=0,_m2=0,_m3=0,_b=0):
+    if r == 16:
+        idx = ((key * 11400714819323198485) >> _shift) & _mask
+        if not (_bits[idx >> 3] >> (idx & 7)) & 1:
+            return 1
     nx = 1073741824
     t = _c[_d0]
     dl, cd, mk, c0, c1, c2 = _e0[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -707,7 +750,7 @@ def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n
             if nh == 0:
                 return -4 - _i0
             _c[_b] = t
-            g = _n0(r - 1, nh)
+            g = _n0(r - 1, nh, key ^ t * _m0)
             _c[_d0] = t
             if g < nx:
                 if g < 0:
@@ -718,8 +761,9 @@ def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n
     dl, cd, mk, c0, c1, c2 = _e1[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -728,7 +772,7 @@ def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n
             if nh == 0:
                 return -4 - _i1
             _c[_b] = t
-            g = _n1(r - 1, nh)
+            g = _n1(r - 1, nh, key ^ t * _m1)
             _c[_d1] = t
             if g < nx:
                 if g < 0:
@@ -739,8 +783,9 @@ def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n
     dl, cd, mk, c0, c1, c2 = _e2[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -749,7 +794,7 @@ def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n
             if nh == 0:
                 return -4 - _i2
             _c[_b] = t
-            g = _n2(r - 1, nh)
+            g = _n2(r - 1, nh, key ^ t * _m2)
             _c[_d2] = t
             if g < nx:
                 if g < 0:
@@ -760,8 +805,9 @@ def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n
     dl, cd, mk, c0, c1, c2 = _e3[t]
     nh = h + dl
     if mk:
-        nh += cd * ((_B[_c[c0]] | _B16[_c[c1]]
-                              | _B32[_c[c2]]) & mk).bit_count()
+        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        if x:
+            nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
     if f < nx:
         if f >= 0:
@@ -770,7 +816,7 @@ def _PT4(r, h, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n
             if nh == 0:
                 return -4 - _i3
             _c[_b] = t
-            g = _n3(r - 1, nh)
+            g = _n3(r - 1, nh, key ^ t * _m3)
             _c[_d3] = t
             if g < nx:
                 if g < 0:
@@ -788,6 +834,9 @@ def _build_pspec():
     _build_moves_plain()
     func_type = (lambda: 0).__class__
     cells, bit, bit16, bit32 = _CELLS, _BIT, _BIT16, _BIT32
+    bits = _BLOOM_BITS
+    if bits is None:
+        bits = b"\xff" * 131072
     funcs = [None] * 80
     for blank in range(16):
         for banned in range(5):
@@ -795,8 +844,11 @@ def _build_pspec():
             tmpl = _PTEMPLATES[len(moves)]
             defaults = tuple(
                 [mv[3] for mv in moves] + [None] * len(moves)
-                + [cells, bit, bit16, bit32]
+                + [cells, bit, bit16, bit32, bits, _BLOOM_SHIFT,
+                   _BLOOM_MASK]
                 + [mv[0] for mv in moves] + [mv[1] for mv in moves]
+                + [(1 << (4 * blank)) | (1 << (4 * mv[0]))
+                   for mv in moves]
                 + [blank])
             funcs[blank * 5 + banned] = func_type(
                 tmpl.__code__, {}, "pspec", defaults)
@@ -842,8 +894,11 @@ def solve_one(board):
     if _PSPEC is not None and _SPEC is None:
         root = _PSPEC[blank * 5]
         bound = heur
+        key = 0
+        for i, t in enumerate(board):
+            key |= t << (4 * i)
         while True:
-            got = root(bound, heur)
+            got = root(bound, heur, key)
             if got < 0:
                 answer = _decode(got)
                 _CACHE[board] = answer
@@ -1026,6 +1081,10 @@ def main():
     if _SPEC is None and (work >= 2000
                           or (len(boards) <= 8 and max_heur >= 20)):
         try:
+            b64 = globals().get('_BLOOM_B64')
+            if b64 is not None and globals().get('_BLOOM_BITS') is None:
+                import binascii
+                globals()['_BLOOM_BITS'] = binascii.a2b_base64(b64)
             if globals().get('_P') is not None and MOVES2P is None:
                 globals()['MOVES2P'] = _marshal.loads(
                     _zlib.decompress(_P))
