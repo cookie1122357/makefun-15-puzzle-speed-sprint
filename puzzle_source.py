@@ -13,7 +13,7 @@ pre-filtered by the banned reverse move and pack per-tile
 deltas into one tuple. Per-board setup (parity, initial
 heuristic, both walking-distance keys) is one table lookup
 pass. The plain search is specialized by unrolled template
-functions cloned per (blank, banned) pair (see _PT1.._PT4
+functions cloned per (blank, banned) pair (see _ST1.._ST4
 below; gated on the workload estimate in main, generic search
 otherwise). Walking distance (per axis, one shared partial-BFS
 table) and its specialized search are kept only for inputs far
@@ -549,7 +549,16 @@ def _build_spec():
 # (blank cell with a banned reverse move has 1-4 moves in
 # D, L, R, U order), cloned per (blank, banned) pair with
 # per-tile entries, callees, destination cells, move indexes
-# and the blank cell bound as default arguments. Templates are
+# and the blank cell bound as default arguments. Defaults are
+# kept slim (entries, callees, dest/idx/blank only): shared
+# tables (_CELLS, _BIT, _BIT16, _BIT32, _BLOOM_BITS) are read
+# as module globals, the Bloom shift/mask are literals, and
+# each entry carries a seventh element km = tile * key-mask so
+# the child key is key ^ km with no multiply or extra lookup.
+# Measured locally ~5% hot over the previous template shape at
+# equal node count; two-layer inlining of the child bodies was
+# tried and was slower (larger frames/bytecode working set ate
+# the saved calls). Templates are
 # ordinary functions in this source, so the marshal stub carries
 # them precompiled and assembly is eighty function clones with
 # no runtime source generation. This removes the move-list loop,
@@ -558,17 +567,20 @@ def _build_spec():
 # cost; main gates assembly on the workload estimate.
 _PSPEC = None
 # Goal-perimeter Bloom filter: bits for every board within
-# exact distance 16 of the goal (241,707 states in 2^20 bits,
-# ~21% false positives, no false negatives). The plain search
-# probes it once when remaining depth is exactly 16: a clear
-# bit proves distance > 16 and prunes the whole subtree below
+# distance 17 of the goal (473,551 states in 2^20 bits,
+# ~36% fill, no false negatives). The plain search probes it
+# at every node with remaining depth <= 17: a clear bit proves
+# distance > 17 >= remaining depth and prunes the subtree below
 # (returning excess 1, i.e. the next IDA bound is at least
 # bound + 2 by parity); a set bit (true member or false
 # positive) simply continues the ordinary search, so the
 # canonical D<L<R<U order is untouched. The packed board key
 # (one nibble per cell) is carried through the templates and
-# updated per move as key ^ tile * ((1 << 4*blank) |
-# (1 << 4*dest)). Bits are injected by the stub as _BLOOM_B64
+# updated per move as key ^ km (km precomputed per entry, see
+# _entries7). The probe shift/mask are baked into the templates
+# as literals 44 and 2^20 - 1, matching this filter size; a
+# different filter size must update the templates too. Bits
+# are injected by the stub as _BLOOM_B64
 # (base64) and decoded in main only when the workload gate
 # says the saving repays the decode; without injection the
 # all-ones fallback never prunes and stays correct.
@@ -576,282 +588,281 @@ _BLOOM_BITS = None
 _BLOOM_SHIFT = 44
 _BLOOM_MASK = (1 << 20) - 1
 
-def _PT1(r, h, key, _e0=None,_n0=None,_c=None,_B=None,_B16=None,_B32=None,_bits=None,_shift=0,_mask=0,_d0=0,_i0=0,_m0=0,_b=0):
-    if r == 16:
-        idx = ((key * 11400714819323198485) >> _shift) & _mask
-        if not (_bits[idx >> 3] >> (idx & 7)) & 1:
+def _ST1(r, h, key, _e0=None,_n0=None,_d0=0,_i0=0,_b=0):
+    if r <= 17:
+        idx = ((key * 11400714819323198485) >> 44) & 1048575
+        if not (_BLOOM_BITS[idx >> 3] >> (idx & 7)) & 1:
             return 1
     nx = 1073741824
-    t = _c[_d0]
-    dl, cd, mk, c0, c1, c2 = _e0[t]
+    t = _CELLS[_d0]
+    dl, cd, mk, c0, c1, c2, km = _e0[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i0
-            _c[_b] = t
-            g = _n0(r - 1, nh, key ^ t * _m0)
-            _c[_d0] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i0
-                nx = g
+    elif nh == 0:
+        return -4 - _i0
+    else:
+        _CELLS[_b] = t
+        g = _n0(r - 1, nh, key ^ km)
+        _CELLS[_d0] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i0
+            nx = g
     return nx
 
-def _PT2(r, h, key, _e0=None,_e1=None,_n0=None,_n1=None,_c=None,_B=None,_B16=None,_B32=None,_bits=None,_shift=0,_mask=0,_d0=0,_d1=0,_i0=0,_i1=0,_m0=0,_m1=0,_b=0):
-    if r == 16:
-        idx = ((key * 11400714819323198485) >> _shift) & _mask
-        if not (_bits[idx >> 3] >> (idx & 7)) & 1:
+def _ST2(r, h, key, _e0=None,_e1=None,_n0=None,_n1=None,_d0=0,_d1=0,_i0=0,_i1=0,_b=0):
+    if r <= 17:
+        idx = ((key * 11400714819323198485) >> 44) & 1048575
+        if not (_BLOOM_BITS[idx >> 3] >> (idx & 7)) & 1:
             return 1
     nx = 1073741824
-    t = _c[_d0]
-    dl, cd, mk, c0, c1, c2 = _e0[t]
+    t = _CELLS[_d0]
+    dl, cd, mk, c0, c1, c2, km = _e0[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i0
-            _c[_b] = t
-            g = _n0(r - 1, nh, key ^ t * _m0)
-            _c[_d0] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i0
-                nx = g
-
-    t = _c[_d1]
-    dl, cd, mk, c0, c1, c2 = _e1[t]
+    elif nh == 0:
+        return -4 - _i0
+    else:
+        _CELLS[_b] = t
+        g = _n0(r - 1, nh, key ^ km)
+        _CELLS[_d0] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i0
+            nx = g
+    t = _CELLS[_d1]
+    dl, cd, mk, c0, c1, c2, km = _e1[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i1
-            _c[_b] = t
-            g = _n1(r - 1, nh, key ^ t * _m1)
-            _c[_d1] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i1
-                nx = g
+    elif nh == 0:
+        return -4 - _i1
+    else:
+        _CELLS[_b] = t
+        g = _n1(r - 1, nh, key ^ km)
+        _CELLS[_d1] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i1
+            nx = g
     return nx
 
-def _PT3(r, h, key, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_c=None,_B=None,_B16=None,_B32=None,_bits=None,_shift=0,_mask=0,_d0=0,_d1=0,_d2=0,_i0=0,_i1=0,_i2=0,_m0=0,_m1=0,_m2=0,_b=0):
-    if r == 16:
-        idx = ((key * 11400714819323198485) >> _shift) & _mask
-        if not (_bits[idx >> 3] >> (idx & 7)) & 1:
+def _ST3(r, h, key, _e0=None,_e1=None,_e2=None,_n0=None,_n1=None,_n2=None,_d0=0,_d1=0,_d2=0,_i0=0,_i1=0,_i2=0,_b=0):
+    if r <= 17:
+        idx = ((key * 11400714819323198485) >> 44) & 1048575
+        if not (_BLOOM_BITS[idx >> 3] >> (idx & 7)) & 1:
             return 1
     nx = 1073741824
-    t = _c[_d0]
-    dl, cd, mk, c0, c1, c2 = _e0[t]
+    t = _CELLS[_d0]
+    dl, cd, mk, c0, c1, c2, km = _e0[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i0
-            _c[_b] = t
-            g = _n0(r - 1, nh, key ^ t * _m0)
-            _c[_d0] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i0
-                nx = g
-
-    t = _c[_d1]
-    dl, cd, mk, c0, c1, c2 = _e1[t]
+    elif nh == 0:
+        return -4 - _i0
+    else:
+        _CELLS[_b] = t
+        g = _n0(r - 1, nh, key ^ km)
+        _CELLS[_d0] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i0
+            nx = g
+    t = _CELLS[_d1]
+    dl, cd, mk, c0, c1, c2, km = _e1[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i1
-            _c[_b] = t
-            g = _n1(r - 1, nh, key ^ t * _m1)
-            _c[_d1] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i1
-                nx = g
-
-    t = _c[_d2]
-    dl, cd, mk, c0, c1, c2 = _e2[t]
+    elif nh == 0:
+        return -4 - _i1
+    else:
+        _CELLS[_b] = t
+        g = _n1(r - 1, nh, key ^ km)
+        _CELLS[_d1] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i1
+            nx = g
+    t = _CELLS[_d2]
+    dl, cd, mk, c0, c1, c2, km = _e2[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i2
-            _c[_b] = t
-            g = _n2(r - 1, nh, key ^ t * _m2)
-            _c[_d2] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i2
-                nx = g
+    elif nh == 0:
+        return -4 - _i2
+    else:
+        _CELLS[_b] = t
+        g = _n2(r - 1, nh, key ^ km)
+        _CELLS[_d2] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i2
+            nx = g
     return nx
 
-def _PT4(r, h, key, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n3=None,_c=None,_B=None,_B16=None,_B32=None,_bits=None,_shift=0,_mask=0,_d0=0,_d1=0,_d2=0,_d3=0,_i0=0,_i1=0,_i2=0,_i3=0,_m0=0,_m1=0,_m2=0,_m3=0,_b=0):
-    if r == 16:
-        idx = ((key * 11400714819323198485) >> _shift) & _mask
-        if not (_bits[idx >> 3] >> (idx & 7)) & 1:
+def _ST4(r, h, key, _e0=None,_e1=None,_e2=None,_e3=None,_n0=None,_n1=None,_n2=None,_n3=None,_d0=0,_d1=0,_d2=0,_d3=0,_i0=0,_i1=0,_i2=0,_i3=0,_b=0):
+    if r <= 17:
+        idx = ((key * 11400714819323198485) >> 44) & 1048575
+        if not (_BLOOM_BITS[idx >> 3] >> (idx & 7)) & 1:
             return 1
     nx = 1073741824
-    t = _c[_d0]
-    dl, cd, mk, c0, c1, c2 = _e0[t]
+    t = _CELLS[_d0]
+    dl, cd, mk, c0, c1, c2, km = _e0[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i0
-            _c[_b] = t
-            g = _n0(r - 1, nh, key ^ t * _m0)
-            _c[_d0] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i0
-                nx = g
-
-    t = _c[_d1]
-    dl, cd, mk, c0, c1, c2 = _e1[t]
+    elif nh == 0:
+        return -4 - _i0
+    else:
+        _CELLS[_b] = t
+        g = _n0(r - 1, nh, key ^ km)
+        _CELLS[_d0] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i0
+            nx = g
+    t = _CELLS[_d1]
+    dl, cd, mk, c0, c1, c2, km = _e1[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i1
-            _c[_b] = t
-            g = _n1(r - 1, nh, key ^ t * _m1)
-            _c[_d1] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i1
-                nx = g
-
-    t = _c[_d2]
-    dl, cd, mk, c0, c1, c2 = _e2[t]
+    elif nh == 0:
+        return -4 - _i1
+    else:
+        _CELLS[_b] = t
+        g = _n1(r - 1, nh, key ^ km)
+        _CELLS[_d1] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i1
+            nx = g
+    t = _CELLS[_d2]
+    dl, cd, mk, c0, c1, c2, km = _e2[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i2
-            _c[_b] = t
-            g = _n2(r - 1, nh, key ^ t * _m2)
-            _c[_d2] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i2
-                nx = g
-
-    t = _c[_d3]
-    dl, cd, mk, c0, c1, c2 = _e3[t]
+    elif nh == 0:
+        return -4 - _i2
+    else:
+        _CELLS[_b] = t
+        g = _n2(r - 1, nh, key ^ km)
+        _CELLS[_d2] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i2
+            nx = g
+    t = _CELLS[_d3]
+    dl, cd, mk, c0, c1, c2, km = _e3[t]
     nh = h + dl
     if mk:
-        x = (_B[_c[c0]] | _B16[_c[c1]] | _B32[_c[c2]]) & mk
+        x = (_BIT[_CELLS[c0]] | _BIT16[_CELLS[c1]] | _BIT32[_CELLS[c2]]) & mk
         if x:
             nh += cd if not (x & (x - 1)) else cd * x.bit_count()
     f = nh - r
-    if f < nx:
-        if f >= 0:
+    if f >= 0:
+        if f < nx:
             nx = f
-        else:
-            if nh == 0:
-                return -4 - _i3
-            _c[_b] = t
-            g = _n3(r - 1, nh, key ^ t * _m3)
-            _c[_d3] = t
-            if g < nx:
-                if g < 0:
-                    return g * 4 - _i3
-                nx = g
+    elif nh == 0:
+        return -4 - _i3
+    else:
+        _CELLS[_b] = t
+        g = _n3(r - 1, nh, key ^ km)
+        _CELLS[_d3] = t
+        if g < nx:
+            if g < 0:
+                return g * 4 - _i3
+            nx = g
     return nx
 
-_PTEMPLATES = (None, _PT1, _PT2, _PT3, _PT4)
+_STEMPLATES = (None, _ST1, _ST2, _ST3, _ST4)
+
+
+def _entries7(blank, dest, entries, cache={}):
+    got = cache.get((blank, dest))
+    if got is None:
+        m = (1 << (4 * blank)) | (1 << (4 * dest))
+        got = tuple(e + (t * m,) for t, e in enumerate(entries))
+        cache[(blank, dest)] = got
+    return got
 
 
 def _build_pspec():
-    global _PSPEC
+    global _PSPEC, _BLOOM_BITS
     if _PSPEC is not None:
         return
     _build_moves_plain()
+    if _BLOOM_BITS is None:
+        _BLOOM_BITS = b"\xff" * 131072
     func_type = (lambda: 0).__class__
-    cells, bit, bit16, bit32 = _CELLS, _BIT, _BIT16, _BIT32
-    bits = _BLOOM_BITS
-    if bits is None:
-        bits = b"\xff" * 131072
+    globs = globals()
     funcs = [None] * 80
     for blank in range(16):
         for banned in range(5):
             moves = MOVES2P[blank][banned]
-            tmpl = _PTEMPLATES[len(moves)]
+            tmpl = _STEMPLATES[len(moves)]
             defaults = tuple(
-                [mv[3] for mv in moves] + [None] * len(moves)
-                + [cells, bit, bit16, bit32, bits, _BLOOM_SHIFT,
-                   _BLOOM_MASK]
+                [_entries7(blank, mv[0], mv[3]) for mv in moves]
+                + [None] * len(moves)
                 + [mv[0] for mv in moves] + [mv[1] for mv in moves]
-                + [(1 << (4 * blank)) | (1 << (4 * mv[0]))
-                   for mv in moves]
                 + [blank])
             funcs[blank * 5 + banned] = func_type(
-                tmpl.__code__, {}, "pspec", defaults)
+                tmpl.__code__, globs, "pspec", defaults)
     for blank in range(16):
         for banned in range(5):
             moves = MOVES2P[blank][banned]
